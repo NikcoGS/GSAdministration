@@ -412,6 +412,8 @@ td.row-edit { width: 44px; text-align: right; padding-left: 0; }
   font-size: 13px; font-weight: 600; color: var(--muted);
 }
 .daterange input { margin: 0; }
+/* a from/to pair moves to the next row as one piece; on a phone it may still break inside */
+.range-pair { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
 /* admin invoice editor */
 .ed-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }

@@ -57,6 +57,8 @@
     adminWho: "",             // requester id
     adminFrom: "",
     adminTo: "",
+    adminPaidFrom: "",        // pay-date range
+    adminPaidTo: "",
     adminModule: "payment", // "payment" | "trip" | "petty"
     users: null,            // cached user_directory rows
     recvFilter: "assigned", // "assigned" | "mine" | "all"
@@ -72,6 +74,7 @@
     coderFrom: "",
     expAll: null,             // cached expense tracker rows { items, nameMap }
     expSearch: "", expType: "", expState: "all", expWho: "", expFrom: "", expTo: "",
+    expPaidFrom: "", expPaidTo: "",   // pay-date range
     expSort: { key: "date", dir: "desc" },
     master: null,             // product master { items, loadedAt } for the Name Finder
     namesInput: "",
@@ -83,6 +86,8 @@
     purchCurrency: "",
     purchFrom: "",
     purchTo: "",
+    purchPaidFrom: "",        // pay-date range
+    purchPaidTo: "",
   };
 
   const LOCATIONS = ["Manhattan", "Sedayu", "Premiere"];
@@ -144,6 +149,33 @@
     d ? new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "—";
   const fmtDateTime = (d) =>
     d ? new Date(d).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
+
+  // The day an item was paid, as YYYY-MM-DD, read in local time — the same day
+  // fmtDate(paid_at) shows in the tables. "" when it has not been paid.
+  function paidDayOf(r) {
+    if (!r || !r.paid_at) return "";
+    const d = new Date(r.paid_at);
+    if (isNaN(d)) return "";
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  // True when a pay day falls inside a Paid from / to range. An item that has
+  // not been paid never matches a pay-date range.
+  function inPaidRange(day, from, to) {
+    if (!from && !to) return true;
+    if (!day) return false;
+    return !(from && day < from) && !(to && day > to);
+  }
+
+  // The "period" line of a printed report: the item-date range, the pay-date
+  // range, or both. With only the item-date range it reads as it always did.
+  function reportPeriod(from, to, paidFrom, paidTo, ownLabel) {
+    const span = (a, b) => `${a ? fmtDate(a) : "start"} – ${b ? fmtDate(b) : "today"}`;
+    const own = from || to, paid = paidFrom || paidTo;
+    if (!paid) return own ? span(from, to) : "all dates";
+    return (own ? `${ownLabel} ${span(from, to)} · ` : "") + `Paid ${span(paidFrom, paidTo)}`;
+  }
 
   // Turn database errors into something the person can act on.
   // A row-level-security rejection means "you lack the feature", not a bug.
@@ -3203,6 +3235,7 @@
       if (state.purchCurrency && (r.currency || "IDR") !== state.purchCurrency) return false;
       if (state.purchFrom && dateOf(r) < state.purchFrom) return false;
       if (state.purchTo && dateOf(r) > state.purchTo) return false;
+      if (!inPaidRange(paidDayOf(r), state.purchPaidFrom, state.purchPaidTo)) return false;
       if (!q) return true;
       const hay = [
         r.ref_number, r.payee_name, r.title, r.buyer, r.description,
@@ -3263,7 +3296,8 @@
     const opt = (v, cur, label) =>
       `<option value="${esc(v)}"${cur === v ? " selected" : ""}>${esc(label != null ? label : v)}</option>`;
     const filtered =
-      state.purchSupplier || state.purchCurrency || state.purchFrom || state.purchTo;
+      state.purchSupplier || state.purchCurrency || state.purchFrom || state.purchTo ||
+      state.purchPaidFrom || state.purchPaidTo;
 
     root.innerHTML = `
       <div class="toolbar">
@@ -3287,10 +3321,14 @@
         <select id="purch-currency" title="Currency">
           ${opt("", state.purchCurrency, "All currencies")}${currencies.map((c) => opt(c, state.purchCurrency)).join("")}
         </select>
-        <label class="daterange">Invoice date from
+        <span class="range-pair"><label class="daterange">Invoice date from
           <input type="date" id="purch-from" value="${esc(state.purchFrom || "")}" /></label>
         <label class="daterange">to
-          <input type="date" id="purch-to" value="${esc(state.purchTo || "")}" /></label>
+          <input type="date" id="purch-to" value="${esc(state.purchTo || "")}" /></label></span>
+        <span class="range-pair"><label class="daterange" title="The day the invoice was settled — the date in the Paid column">Paid from
+          <input type="date" id="purch-paid-from" value="${esc(state.purchPaidFrom || "")}" /></label>
+        <label class="daterange">to
+          <input type="date" id="purch-paid-to" value="${esc(state.purchPaidTo || "")}" /></label></span>
         ${filtered ? '<button class="btn btn-ghost btn-sm" id="purch-clear">✕ Clear filters</button>' : ""}
       </div>
       ${actionRow("purch", rows.length, state.purchAll.length, filtered || q || f !== "all", [
@@ -3381,8 +3419,11 @@
     setFilter("purch-currency", "purchCurrency");
     setFilter("purch-from", "purchFrom");
     setFilter("purch-to", "purchTo");
+    setFilter("purch-paid-from", "purchPaidFrom");
+    setFilter("purch-paid-to", "purchPaidTo");
     $("#purch-clear")?.addEventListener("click", () => {
       state.purchSupplier = state.purchCurrency = state.purchFrom = state.purchTo = "";
+      state.purchPaidFrom = state.purchPaidTo = "";
       renderPurchasing();
     });
     $("#purch-refresh").addEventListener("click", () => { state.purchAll = null; state.expAll = null; renderPurchasing(); });
@@ -3436,9 +3477,7 @@
     const company = cfg.COMPANY_NAME || "Company";
     const today = new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "long", year: "numeric" });
     const preparedBy = state.profile.full_name || state.profile.email || "";
-    const period = state.purchFrom || state.purchTo
-      ? `${state.purchFrom ? fmtDate(state.purchFrom) : "start"} – ${state.purchTo ? fmtDate(state.purchTo) : "today"}`
-      : "all dates";
+    const period = reportPeriod(state.purchFrom, state.purchTo, state.purchPaidFrom, state.purchPaidTo, "Invoiced");
     const FILTER_LABEL = { all: "all statuses", paid: "paid", unpaid: "approved – unpaid", pending: "pending", cancelled: "cancelled" };
     const scope = [
       state.purchSupplier || "all suppliers",
@@ -4107,6 +4146,7 @@
       if (state.expWho && it.r.requester_id !== state.expWho) return false;
       if (state.expFrom && it.date < state.expFrom) return false;
       if (state.expTo && it.date > state.expTo) return false;
+      if (!inPaidRange(it.paidOn, state.expPaidFrom, state.expPaidTo)) return false;
       if (!q) return true;
       const hay = [it.who, it.title, it.detail, it.r.description, it.r.review_note, it.r.cancel_reason,
         it.r.payee_name, it.r.ref_number, it.r.claimant_name, ...it.lines.map((l) => l.keterangan)]
@@ -4154,7 +4194,8 @@
     const people = [...new Set(items.map((it) => it.r.requester_id).filter(Boolean))]
       .map((id) => [id, nameMap[id] || "—"]).sort((a, b) => a[1].localeCompare(b[1]));
     const opt = (v, cur, label) => `<option value="${esc(v)}"${cur === v ? " selected" : ""}>${esc(label)}</option>`;
-    const narrowed = state.expSearch || state.expType || state.expWho || state.expFrom || state.expTo;
+    const narrowed = state.expSearch || state.expType || state.expWho || state.expFrom || state.expTo ||
+      state.expPaidFrom || state.expPaidTo;
 
     root.innerHTML = `
       <div class="toolbar">
@@ -4166,8 +4207,10 @@
       <div class="toolbar filters">
         <select id="exp-type">${opt("", state.expType, "All types")}${Object.entries(EXP_TYPES).map(([k, l]) => opt(k, state.expType, l)).join("")}</select>
         <select id="exp-who">${opt("", state.expWho, "Everyone")}${people.map(([id, n]) => opt(id, state.expWho, n)).join("")}</select>
-        <label class="daterange">Date from <input type="date" id="exp-from" value="${esc(state.expFrom)}" /></label>
-        <label class="daterange">to <input type="date" id="exp-to" value="${esc(state.expTo)}" /></label>
+        <span class="range-pair"><label class="daterange">Date from <input type="date" id="exp-from" value="${esc(state.expFrom)}" /></label>
+        <label class="daterange">to <input type="date" id="exp-to" value="${esc(state.expTo)}" /></label></span>
+        <span class="range-pair"><label class="daterange" title="The transfer date of the payment that settled the item">Paid from <input type="date" id="exp-paid-from" value="${esc(state.expPaidFrom)}" /></label>
+        <label class="daterange">to <input type="date" id="exp-paid-to" value="${esc(state.expPaidTo)}" /></label></span>
         ${narrowed ? `<span class="fx-hint">${rows.length} of ${items.length}</span><button class="btn btn-ghost btn-sm" id="exp-clear">✕ Clear filters</button>` : ""}
       </div>
       ${actionRow("exp", rows.length, items.length, narrowed, [
@@ -4227,8 +4270,10 @@
     );
     const onFilter = (id, prop) => $("#" + id)?.addEventListener("change", (e) => { state[prop] = e.target.value; renderExpenses(); });
     onFilter("exp-type", "expType"); onFilter("exp-who", "expWho"); onFilter("exp-from", "expFrom"); onFilter("exp-to", "expTo");
+    onFilter("exp-paid-from", "expPaidFrom"); onFilter("exp-paid-to", "expPaidTo");
     $("#exp-clear")?.addEventListener("click", () => {
-      state.expSearch = state.expType = state.expWho = state.expFrom = state.expTo = ""; renderExpenses();
+      state.expSearch = state.expType = state.expWho = state.expFrom = state.expTo = "";
+      state.expPaidFrom = state.expPaidTo = ""; renderExpenses();
     });
     $("#exp-refresh").addEventListener("click", () => { state.expAll = null; renderExpenses(); });
     $("#exp-export").addEventListener("click", () => exportExpensesCsv(rows));
@@ -4283,9 +4328,7 @@
     const company = cfg.COMPANY_NAME || "Company";
     const today = new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "long", year: "numeric" });
     const preparedBy = state.profile.full_name || state.profile.email || "";
-    const period = state.expFrom || state.expTo
-      ? `${state.expFrom ? fmtDate(state.expFrom) : "start"} – ${state.expTo ? fmtDate(state.expTo) : "today"}`
-      : "all dates";
+    const period = reportPeriod(state.expFrom, state.expTo, state.expPaidFrom, state.expPaidTo, "Dated");
     const scope = [
       state.expType ? EXP_TYPES[state.expType].replace(/^\S+\s/, "") : "all types",
       state.expState === "all" ? "all statuses" : EXP_STATES[state.expState],
@@ -4986,6 +5029,13 @@
       const d = String(cols.date(r) || "").slice(0, 10);
       if (state.adminFrom && d < state.adminFrom) return false;
       if (state.adminTo && d > state.adminTo) return false;
+      if (state.adminPaidFrom || state.adminPaidTo) {
+        // the day the money moved: the transfer date on the item's payment
+        // batch — the same date its payment section is headed with below
+        const bt = batchMap[r.batch_id];
+        const pd = r.paid_at ? (bt && bt.paid_date) || String((bt && bt.created_at) || r.paid_at).slice(0, 10) : "";
+        if (!inPaidRange(pd, state.adminPaidFrom, state.adminPaidTo)) return false;
+      }
       if (!q) return true;
       return cols.search(r, nameMap).toLowerCase().includes(q);
     };
@@ -5032,7 +5082,8 @@
     const people = [...new Set(data.map((r) => r.requester_id).filter(Boolean))]
       .map((id) => [id, nameMap[id] || "—"])
       .sort((a, b) => a[1].localeCompare(b[1]));
-    const narrowed = state.adminSearch || state.adminWho || state.adminFrom || state.adminTo;
+    const narrowed = state.adminSearch || state.adminWho || state.adminFrom || state.adminTo ||
+      state.adminPaidFrom || state.adminPaidTo;
     const filterBar = `
       <div class="toolbar filters">
         <input id="adm-search" placeholder="${esc(cols.placeholder)}" value="${esc(state.adminSearch || "")}"
@@ -5043,10 +5094,14 @@
             .map(([id, n]) => `<option value="${id}"${state.adminWho === id ? " selected" : ""}>${esc(n)}</option>`)
             .join("")}
         </select>
-        <label class="daterange">${esc(cols.dateLabel)} from
+        <span class="range-pair"><label class="daterange">${esc(cols.dateLabel)} from
           <input type="date" id="adm-from" value="${esc(state.adminFrom || "")}" /></label>
         <label class="daterange">to
-          <input type="date" id="adm-to" value="${esc(state.adminTo || "")}" /></label>
+          <input type="date" id="adm-to" value="${esc(state.adminTo || "")}" /></label></span>
+        <span class="range-pair"><label class="daterange" title="The transfer date of the payment — shows only paid items">Paid from
+          <input type="date" id="adm-paid-from" value="${esc(state.adminPaidFrom || "")}" /></label>
+        <label class="daterange">to
+          <input type="date" id="adm-paid-to" value="${esc(state.adminPaidTo || "")}" /></label></span>
         ${
           narrowed
             ? `<span class="fx-hint">${shown.length} of ${data.length}</span>
@@ -5175,8 +5230,18 @@
     onFilter("adm-who", "adminWho");
     onFilter("adm-from", "adminFrom");
     onFilter("adm-to", "adminTo");
+    const onPaid = (id, prop) =>
+      $("#" + id, root)?.addEventListener("change", (e) => {
+        state[prop] = e.target.value;
+        // paid items sit under Approved — on any other tab a pay-date range would show nothing
+        if (e.target.value && state.adminFilter !== "approved" && state.adminFilter !== "all") state.adminFilter = "approved";
+        renderAdmin();
+      });
+    onPaid("adm-paid-from", "adminPaidFrom");
+    onPaid("adm-paid-to", "adminPaidTo");
     $("#adm-clear", root)?.addEventListener("click", () => {
       state.adminSearch = state.adminWho = state.adminFrom = state.adminTo = "";
+      state.adminPaidFrom = state.adminPaidTo = "";
       renderAdmin();
     });
     wireRowClicks(root, shown, true, nameMap, mod);
