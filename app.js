@@ -5451,6 +5451,18 @@
   }
   const isPartiallyPaid = (r) => paidSoFar(r) > 0 && !r.paid_at;
 
+  // The account an item is finally paid into: the supplier's for a payment
+  // request, the requester's own rekening for a reimbursement. Items with the
+  // same key go to one payee; different keys are different payees.
+  function payKeyOf(it) {
+    const r = it.r || {};
+    if (it.type !== "payment") return "self:" + r.requester_id;
+    return r.bank_account_number
+      ? "a:" + String(r.bank_account_number).replace(/\D+/g, "")
+      : "p:" + String(r.payee_name || "").trim().toLowerCase();
+  }
+  const payeeCount = (items) => new Set(items.map(payKeyOf)).size;
+
   // IDR value of what is still OWED, not of the whole invoice. idrValue() is the
   // right figure for the purchasing book, but anything totalling money waiting
   // to be paid must take off the part already paid — otherwise a half-paid
@@ -5787,7 +5799,11 @@
         const slot2 = card.querySelector("#file-slot");
         const bits = [];
         if (bt.paid_date) bits.push("paid " + fmtDate(bt.paid_date));
-        if (bt.amount) bits.push(money(bt.amount, bt.currency || "IDR"));
+        // a transfer that also paid other items: its total is not this item's figure
+        const coversMore =
+          (bt.currency || "IDR") === (TYPES[type].currency(r) || "IDR") &&
+          Number(bt.amount) > Number(TYPES[type].amount(r) || 0) + 1;
+        if (bt.amount) bits.push(money(bt.amount, bt.currency || "IDR") + (coversMore ? " sent in total (also covers other items)" : ""));
         if (bt.fees) bits.push("+ " + money(bt.fees, bt.currency || "IDR") + " fees");
         if (bt.bank_ref) bits.push("ref " + bt.bank_ref);
         if (bits.length) slot2.append(el(`<span class="hint">💸 ${esc(bits.join(" · "))}</span>`));
@@ -5953,16 +5969,25 @@
     const singleCur = curs.length === 1 ? curs[0] : null;
     const today = new Date().toISOString().slice(0, 10);
     const curOptions = [...new Set(["IDR", ...curs, "USD", "SGD", "EUR"])];
+    // One payment covering several payees: the money left as a single transfer
+    // (usually to an account that pays each of them on), so the form names the
+    // payee on every line and no single destination account is expected.
+    const payees = payeeCount(items);
+    const combined = payees > 1;
+    const hasIdr = curs.includes("IDR");
 
     const card = el(`
       <div>
         <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
           <div>
             <h3 style="margin:0 0 4px">💸 Input payment</h3>
-            <span class="hint">${items.length} item${items.length === 1 ? "" : "s"} · expected total <b>${totalStr}</b></span>
+            <span class="hint">${items.length} item${items.length === 1 ? "" : "s"}${combined ? ` · ${payees} payees` : ""} · expected total <b>${totalStr}</b></span>
           </div>
           <button class="btn btn-ghost btn-sm" data-close>✕</button>
         </div>
+        ${combined
+          ? `<div class="combined-note">🔀 <b>Combined payment</b> — these items go to ${payees} different accounts. Record the one transfer that covered them all. Every item below is marked paid on that date and shares the receipts attached here.</div>`
+          : ""}
         <div class="alloc-box">
           <div class="alloc-head"><span>Invoice</span><span>Outstanding</span><span>Paying now</span></div>
           ${items
@@ -5970,9 +5995,11 @@
               const rem = remainingOf(it.type, it.r);
               const cur = TYPES[it.type].currency(it.r) || "IDR";
               const partial = isPartiallyPaid(it.r);
+              const d = combined ? it.dest : null; // who this line is paid on to
               return `<div class="alloc-row">
                   <span>
                     ${esc(TYPES[it.type].title(it.r))}
+                    ${d ? `<div class="paytiny">→ ${esc(d.label || "")}${d.acct ? ` · ${esc(d.bank || "Bank")} <span class="rek">${esc(d.acct)}</span>` : ""}</div>` : ""}
                     ${partial ? `<div class="paytiny">already paid ${money(paidSoFar(it.r), cur)} of ${money(TYPES[it.type].amount(it.r), cur)}</div>` : ""}
                   </span>
                   <span class="amount">${money(rem, cur)}</span>
@@ -5990,7 +6017,7 @@
           <label>Payment date
             <input name="paid_date" type="date" value="${today}" required />
           </label>
-          <label>Amount transferred
+          <label>Amount transferred${singleCur ? "" : ` <span class="hint">(items are in ${esc(curs.join(" + "))} — type what was actually sent)</span>`}
             <input name="amount" type="number" step="0.01" min="0" value="${singleCur ? totals[singleCur] : ""}" required />
           </label>
           <label>Currency
@@ -6003,11 +6030,11 @@
             <input name="fees" type="number" step="0.01" min="0" placeholder="Remittance / admin fee" />
           </label>
           <label>Note <span class="hint">(optional)</span>
-            <input name="note" placeholder="e.g. transferred via BCA mobile" />
+            <input name="note" placeholder="${combined ? "e.g. sent to the admin account, paid out from there" : "e.g. transferred via BCA mobile"}" />
           </label>
           ${curs.some((c) => c !== "IDR")
-            ? `<label class="full">Actual IDR paid — excluding bank fee <span class="hint">(reprices the foreign items into IDR)</span>
-                 <input name="idr_paid" type="number" step="0.01" min="0" placeholder="Total IDR debited for this payment, without fees" />
+            ? `<label class="full">${hasIdr ? "Actual IDR paid for the foreign-currency items" : "Actual IDR paid"} — excluding bank fee <span class="hint">(reprices the foreign items into IDR)</span>
+                 <input name="idr_paid" type="number" step="0.01" min="0" placeholder="${hasIdr ? "IDR debited for the foreign-currency items only, without fees" : "Total IDR debited for this payment, without fees"}" />
                </label>`
             : ""}
           <div class="full">
@@ -6041,6 +6068,8 @@
     // keep "amount transferred" in step with what is being applied per invoice
     const amountInput = card.querySelector("input[name=amount]");
     const syncAllocTotal = () => {
+      // lines in different currencies do not add up to one figure
+      if (!singleCur) return;
       let sum = 0;
       $$(".alloc-amt", card).forEach((i) => (sum += Number(i.value) || 0));
       amountInput.value = Math.round(sum * 100) / 100;
@@ -6109,12 +6138,19 @@
         checks.push([ok, `Date on receipt: ${fmtDate(p.date)}` + (ok ? " — matches" : ` — you entered ${fmtDate(enteredDate)}`)]);
       } else checks.push([null, "Date: not readable on the receipt"]);
 
-      // destination account vs the items' expected accounts
+      // destination account vs the items' expected accounts. A combined payment
+      // goes to an account that pays the payees on, so its receipt is not
+      // expected to show any of theirs — that is noted, not counted as a mismatch.
       const expectedAccounts = [...new Set(items.map((it) => it.r.bank_account_number).filter(Boolean))];
       if (p.to_account) {
         const norm = (s) => String(s).replace(/\D+/g, "");
-        const ok = expectedAccounts.length ? expectedAccounts.some((a) => norm(a) === norm(p.to_account)) : null;
-        checks.push([ok, `Destination: ${p.bank ? p.bank + " " : ""}${p.to_account}${p.to_name ? " (" + p.to_name + ")" : ""}` + (ok === false ? " — does not match the request's account" : ok ? " — matches" : "")]);
+        const hit = expectedAccounts.some((a) => norm(a) === norm(p.to_account));
+        const combined = payeeCount(items) > 1;
+        const ok = combined ? (hit ? true : null) : expectedAccounts.length ? hit : null;
+        const tail = combined
+          ? hit ? " — one of the payees' accounts" : " — combined payment, not checked against the payees' accounts"
+          : ok === false ? " — does not match the request's account" : ok ? " — matches" : "";
+        checks.push([ok, `Destination: ${p.bank ? p.bank + " " : ""}${p.to_account}${p.to_name ? " (" + p.to_name + ")" : ""}` + tail]);
       }
       if (p.reference) {
         const refInput = card.querySelector("input[name=bank_ref]");
@@ -6322,7 +6358,13 @@
       // reprice foreign-currency requests into IDR using the actual paid value
       try {
         const idrPaidInput = card.querySelector("input[name=idr_paid]");
-        const idrPaid = (idrPaidInput ? Number(idrPaidInput.value) : 0) || (currency === "IDR" ? amount : 0);
+        // rupiah that went to the foreign items: the figure typed for them, or,
+        // on a rupiah transfer, what is left once the rupiah items in the same
+        // payment have taken theirs
+        const idrSide = allocations
+          .filter((a) => (TYPES[a.it.type].currency(a.it.r) || "IDR") === "IDR")
+          .reduce((s, a) => s + a.amount, 0);
+        const idrPaid = (idrPaidInput ? Number(idrPaidInput.value) : 0) || (currency === "IDR" ? Math.max(0, amount - idrSide) : 0);
         const foreign = items.filter((it) => it.type === "payment" && (it.r.currency || "IDR") !== "IDR");
         const foreignCurs = [...new Set(foreign.map((it) => it.r.currency))];
         if (idrPaid > 0 && foreign.length && foreignCurs.length === 1) {
@@ -6530,9 +6572,10 @@
           Object.keys(groups).length === 1 ? "" : "s"
         } awaiting payment.</span>
         <span class="spacer"></span>
+        <button class="btn btn-ghost btn-sm" id="dis-sel-all" title="Tick every item on this page">☑️ Select all</button>
         <button class="btn btn-ghost btn-sm" id="print-all">🖨️ Print all pending payments</button>
       </div>
-      <p class="hint" style="margin:-8px 0 14px">⠿ Drag a payee to set which one is paid first — the order carries into the printed instruction sheet.</p>
+      <p class="hint" style="margin:-8px 0 14px">⠿ Drag a payee to set which one is paid first — the order carries into the printed instruction sheet.<br>☑️ Tick items from any payee to pay them together — one transfer recorded once, for a run that is sent to one account and paid out from there.</p>
       <div id="dis-groups">`;
 
     const payRank = loadPayOrder();
@@ -6588,6 +6631,8 @@
         }
         if (!dests[key]) dests[key] = { label, bank, acct, holder, items: [] };
         dests[key].items.push(it);
+        // the payment form names the payee on each line of a combined payment
+        it.dest = { label: dests[key].label, bank: dests[key].bank, acct: dests[key].acct, holder: dests[key].holder };
       });
 
       const destHtml = byPayOrder(Object.keys(dests), payRank)
@@ -6681,7 +6726,7 @@
                   // when everything for this person goes to the same account
                   Object.keys(dests).length === 1
                     ? `<button class="btn btn-success btn-sm mark-all-paid" data-uid="${uid}">💸 Pay all (${groupItems.length})</button>`
-                    : `<span class="hint">${Object.keys(dests).length} accounts — pay per group below</span>`
+                    : `<span class="hint">${Object.keys(dests).length} accounts — pay each below, or tick items to pay them together</span>`
                 }
               </div>
             </div>
@@ -6691,6 +6736,18 @@
       liveKeys.push("u:" + uid);
     }
     html += "</div>";
+    // shows once anything is ticked: pays the ticked items, whichever payees they belong to
+    html += `
+      <div id="dis-selbar" class="selbar hidden">
+        <div>
+          <div class="selbar-count" id="dis-sel-count"></div>
+          <div class="selbar-total" id="dis-sel-total"></div>
+        </div>
+        <div class="selbar-actions">
+          <button class="btn btn-ghost btn-sm" id="dis-sel-clear">Clear</button>
+          <button class="btn btn-primary" id="dis-sel-pay">💸 Pay selected</button>
+        </div>
+      </div>`;
 
     root.innerHTML = html;
 
@@ -6752,9 +6809,27 @@
         if (groupItems.length) openPaymentModal(groupItems);
       })
     );
-    // ---- selecting a subset of a payee's invoices ----
-    // Selection stays inside one destination: a payment is one transfer to one
-    // account, so items from different payees can't be combined.
+    // ---- ticking invoices ----
+    // Ticks inside one payee narrow that payee's own Pay button. Ticks may also
+    // span payees: the bar at the bottom pays everything ticked as ONE payment
+    // record — for a run where the money leaves in a single transfer to one
+    // account and is paid on to each payee from there.
+    const allPicked = () =>
+      $$(".sel-dest", root)
+        .filter((c) => c.checked)
+        .map((c) => destList[Number(c.dataset.di)].items[Number(c.dataset.i)]);
+
+    const refreshBar = () => {
+      const picked = allPicked();
+      $("#dis-selbar", root).classList.toggle("hidden", !picked.length);
+      if (!picked.length) return;
+      const n = payeeCount(picked);
+      $("#dis-sel-count", root).textContent =
+        `${picked.length} item${picked.length === 1 ? "" : "s"} selected` + (n > 1 ? ` · ${n} payees` : "");
+      $("#dis-sel-total", root).innerHTML = destTotalHtml(picked);
+      $("#dis-sel-pay", root).textContent = `💸 ${n > 1 ? "Pay together" : "Pay selected"} (${picked.length})`;
+    };
+
     const selectedFor = (di) => {
       const d = destList[Number(di)];
       const picked = $$(`.sel-dest[data-di="${di}"]`, root)
@@ -6780,7 +6855,19 @@
         all.checked = n === boxes.length && n > 0;
         all.indeterminate = n > 0 && n < boxes.length;
       }
+      refreshBar();
     };
+    // tick or untick everything on the page
+    const tickAll = (on) => {
+      $$(".sel-dest", root).forEach((c) => (c.checked = on));
+      destList.forEach((_, di) => refreshDest(di));
+    };
+    $("#dis-sel-all", root)?.addEventListener("click", () => tickAll(true));
+    $("#dis-sel-clear", root)?.addEventListener("click", () => tickAll(false));
+    $("#dis-sel-pay", root)?.addEventListener("click", () => {
+      const picked = allPicked();
+      if (picked.length) openPaymentModal(picked);
+    });
 
     $$(".sel-dest", root).forEach((c) =>
       c.addEventListener("click", (e) => { e.stopPropagation(); refreshDest(c.dataset.di); })
