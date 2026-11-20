@@ -616,6 +616,175 @@
   // ==========================================================================
   //  VIEW: NEW REQUEST — split into Supplier payment / Expenses payment
   // ==========================================================================
+  // ==========================================================================
+  //  DUPLICATE CHECK — is this invoice already in the system?
+  //  The database is asked, not the list this person can see: the copy that
+  //  matters is usually one a colleague entered. An invoice is the same when
+  //  its number matches, ignoring case, spaces and punctuation. With no number
+  //  on either side to compare, the same payee and amount entered in the last
+  //  30 days is flagged instead.
+  // ==========================================================================
+  const DUP_FIELDS = "id,ref_number,payee_name,title,amount,currency,invoice_date,status,paid_at,created_at,requester_id";
+  const normRef = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const likeExact = (s) => String(s).replace(/[\\%_]/g, "\\$&"); // ilike with no wildcards
+
+  // "PT. Alpha Golf" and "Alpha Golf" are one supplier: compare the names
+  // without the company words, and let one contain the other.
+  const COMPANY_WORDS = new Set(["pt", "cv", "ud", "tbk", "ltd", "llc", "inc", "co", "corp", "pte", "company", "limited"]);
+  function sameSupplier(a, b) {
+    const core = (s) =>
+      String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").split(" ").filter((w) => w && !COMPANY_WORDS.has(w)).join("");
+    const x = core(a), y = core(b);
+    if (!x || !y) return false;
+    return x === y || (Math.min(x.length, y.length) >= 4 && (x.includes(y) || y.includes(x)));
+  }
+
+  // checks: [{ ref_number, payee_name, amount, currency }] → one list of matches
+  // per check. Never throws: a check that cannot run must not stop a submission.
+  async function findDuplicates(checks) {
+    const out = checks.map(() => []);
+    if (!checks.length) return out;
+    try {
+      const { data, error } = await sb.rpc("find_duplicate_requests", { p_checks: checks });
+      if (!error) {
+        (data || []).forEach((m) => { if (out[m.idx]) out[m.idx].push(m); });
+        return out;
+      }
+      // The database function is not installed yet: look through what this
+      // person may read — their own requests, or everything for a reviewer.
+      const since = new Date(Date.now() - 30 * 864e5).toISOString();
+      await Promise.all(checks.map(async (c, i) => {
+        const ref = String(c.ref_number || "").trim(), payee = String(c.payee_name || "").trim();
+        let q;
+        if (ref) q = sb.from("payment_requests").select(DUP_FIELDS).ilike("ref_number", likeExact(ref));
+        else if (payee && Number(c.amount) > 0)
+          q = sb.from("payment_requests").select(DUP_FIELDS).ilike("payee_name", likeExact(payee))
+            .eq("amount", Number(c.amount)).eq("currency", c.currency || "IDR").gte("created_at", since);
+        if (!q) return;
+        const { data: rows } = await q.limit(20);
+        (rows || []).forEach((r) => out[i].push({
+          ...r, idx: i, by_ref: !!ref, is_paid: !!r.paid_at, is_mine: r.requester_id === state.user.id, requester_name: "",
+        }));
+      }));
+    } catch (_e) { /* offline, or no access — carry on without the check */ }
+    return out;
+  }
+
+  // enough filled in for a check to mean anything
+  const dupCheckable = (c) => !!normRef(c.ref_number) || (!!String(c.payee_name || "").trim() && Number(c.amount) > 0);
+
+  const dupStatus = (m) =>
+    m.is_paid ? "Paid"
+    : m.status === "approved" ? "Approved, not yet paid"
+    : m.status === "pending" ? "Waiting for approval"
+    : m.status === "rejected" ? "Rejected"
+    : m.status === "cancelled" ? "Cancelled" : m.status || "";
+  // same: same number and supplier · number: same number, another supplier ·
+  // amount: nothing to compare numbers on, same payee and amount recently
+  const dupKind = (cand, m) => (!m.by_ref ? "amount" : sameSupplier(cand.payee_name, m.payee_name) ? "same" : "number");
+  const DUP_LEAD = {
+    same: "This invoice number is already in the system for this supplier",
+    number: "This invoice number is already in the system under another supplier",
+    amount: "A request to the same payee for the same amount was entered in the last 30 days",
+  };
+  const DUP_SHORT = { same: "Already entered", number: "Same number, other supplier", amount: "Same payee and amount" };
+  const dupWho = (m) => "entered " + fmtDate(m.created_at) + (m.is_mine ? " by you" : m.requester_name ? " by " + m.requester_name : "");
+  function dupLine(m) {
+    const bits = [
+      m.ref_number ? "No. " + m.ref_number : null,
+      m.payee_name,
+      money(m.amount, m.currency || "IDR"),
+      m.invoice_date ? "invoice dated " + fmtDate(m.invoice_date) : null,
+      dupWho(m),
+    ].filter(Boolean);
+    return `${esc(bits.join(" · "))} · <b>${esc(dupStatus(m))}</b>`;
+  }
+  // the matches for one request, grouped by kind, the surest first
+  function dupHtml(cand, matches) {
+    return ["same", "number", "amount"]
+      .map((k) => {
+        const ms = matches.filter((m) => dupKind(cand, m) === k);
+        return ms.length
+          ? `<div class="dup-kind">⚠️ ${DUP_LEAD[k]}:</div><ul class="dup-list">${ms.map((m) => `<li>${dupLine(m)}</li>`).join("")}</ul>`
+          : "";
+      })
+      .join("");
+  }
+
+  // Keeps a form's "already in the system" notice in step with what is typed.
+  // Returns the check, to call after the fields are filled from a document.
+  function wireDupNotice(box, inputs, read) {
+    let seq = 0;
+    const run = async () => {
+      const cand = read();
+      const mine = ++seq;
+      const matches = dupCheckable(cand) ? (await findDuplicates([cand]))[0] : [];
+      if (mine !== seq || !box.isConnected) return; // something newer was typed, or the form is gone
+      box.classList.toggle("hidden", !matches.length);
+      box.innerHTML = matches.length
+        ? dupHtml(cand, matches) + '<div class="hint">You can still submit it — you will be asked to confirm.</div>'
+        : "";
+    };
+    inputs.forEach((i) => i && i.addEventListener("change", run));
+    return run;
+  }
+
+  // The question put before anything that looks like a duplicate is saved.
+  // entries: [{ label, cand, matches, twin }] → "all" | "skip" | "cancel".
+  // opts.total and opts.clean are set by the batch form, which can also submit
+  // just the rows that raised nothing.
+  function askDuplicates(entries, opts = {}) {
+    return new Promise((resolve) => {
+      const many = opts.total > 1;
+      const card = el(`
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
+            <div>
+              <h3 style="margin:0 0 4px">⚠️ ${many ? "Some of these may already be in the system" : "This may already be in the system"}</h3>
+              <span class="hint">Check before submitting — an invoice entered twice can be approved and paid twice.</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-close>✕</button>
+          </div>
+          ${entries
+            .map(
+              (e) => `<div class="dup-box" style="margin-top:12px">
+                ${e.label ? `<div class="dup-entry-h">${esc(e.label)}</div>` : ""}
+                ${dupHtml(e.cand, e.matches)}
+                ${e.twin ? `<div class="dup-kind">⚠️ Same invoice number as another file in this batch: ${esc(e.twin)}</div>` : ""}
+              </div>`
+            )
+            .join("")}
+          <div class="modal-actions" style="flex-wrap:wrap">
+            <button class="btn btn-primary" data-close>Go back</button>
+            ${many && opts.clean > 0 ? `<button class="btn btn-ghost" id="dup-skip">Submit only the ${opts.clean} without a warning</button>` : ""}
+            <button class="btn btn-ghost" id="dup-all">${many ? `Submit all ${opts.total} anyway` : "Submit anyway"}</button>
+          </div>
+        </div>`);
+      let done = false;
+      const modal = $("#modal");
+      const finish = (answer) => {
+        if (done) return;
+        done = true;
+        modal.removeEventListener("click", onClose);
+        closeModal();
+        resolve(answer);
+      };
+      const onClose = (e) => { if (e.target.hasAttribute("data-close")) finish("cancel"); };
+      openModal(card);
+      modal.addEventListener("click", onClose);
+      card.querySelector("#dup-all").addEventListener("click", () => finish("all"));
+      card.querySelector("#dup-skip")?.addEventListener("click", () => finish("skip"));
+    });
+  }
+
+  // One request about to be saved: true to go ahead.
+  async function passDupCheck(cand) {
+    if (!dupCheckable(cand)) return true;
+    const [matches] = await findDuplicates([cand]);
+    if (!matches.length) return true;
+    return (await askDuplicates([{ cand, matches }])) === "all";
+  }
+
   function renderNewRequest() {
     const root = $("#view-root");
     const t = state.payType || "expense";
@@ -679,7 +848,7 @@
               <div class="table-wrap"><table class="batch-table">
                 <thead><tr><th>File</th><th>Type</th><th>Payee / supplier</th><th>Invoice no</th><th>Date</th><th>Amount</th><th>Lines</th><th>Status</th><th></th></tr></thead>
                 <tbody>${rows.map((r) => `
-                  <tr data-id="${r.id}" class="${r.status === "saved" ? "bt-saved" : ""}">
+                  <tr data-id="${r.id}" class="${r.status === "saved" ? "bt-saved" : (r.dups && r.dups.length) || r.twin ? "bt-flag" : ""}">
                     <td><div style="font-weight:600;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.file.name)}">${esc(r.file.name)}</div>
                         ${inp(r, "title", "text", 'placeholder="Purpose / title" style="margin-top:4px;min-width:180px"')}</td>
                     <td><select class="bt-f" data-id="${r.id}" data-f="type" ${r.status === "saved" ? "disabled" : ""}>
@@ -695,7 +864,7 @@
                       ${r.idr_estimate && (r.f.currency || "IDR") !== "IDR" ? `<div class="paytiny">≈ ${esc(money(r.idr_estimate, "IDR"))} est.</div>` : ""}
                     </td>
                     <td class="paytiny">${r.f.type === "supplier" ? `${(r.items || []).length} item${(r.items || []).length === 1 ? "" : "s"}${(r.charges || []).length ? ` + ${r.charges.length} biaya` : ""}` : "—"}</td>
-                    <td>${badge(r)}${r.status === "error" && r.error ? `<div class="paytiny" style="color:var(--red);max-width:160px">${esc(r.error)}</div>` : ""}${r.repaired ? `<div class="paytiny" style="color:var(--amber);max-width:160px">prices corrected to the printed totals — check</div>` : ""}</td>
+                    <td>${badge(r)}${r.status === "error" && r.error ? `<div class="paytiny" style="color:var(--red);max-width:160px">${esc(r.error)}</div>` : ""}${r.repaired ? `<div class="paytiny" style="color:var(--amber);max-width:160px">prices corrected to the printed totals — check</div>` : ""}<div class="bt-dup">${batchDupHtml(r)}</div></td>
                     <td>${r.status === "saved" ? "" : `<button class="btn btn-ghost btn-sm bt-del" data-id="${r.id}" title="Remove">✕</button>`}</td>
                   </tr>`).join("")}</tbody>
               </table></div>
@@ -720,6 +889,7 @@
         r.f[el2.dataset.f] = el2.value;
         if (el2.dataset.f === "amount" && r.docTotal) r.mismatch = Math.abs(Number(el2.value) - r.docTotal) > Math.max(1, r.docTotal * 0.005);
         if (el2.dataset.f === "type" || el2.dataset.f === "amount") renderBatchForm(root);
+        if (["ref_number", "payee_name", "amount", "currency"].includes(el2.dataset.f)) checkBatchDups();
       })
     );
     $$(".bt-del", root).forEach((b) => b.addEventListener("click", () => { state.batchRows = rows.filter((x) => x.id !== b.dataset.id); renderBatchForm(root); }));
@@ -728,6 +898,45 @@
       renderBatchForm(root); readBatch(root);
     });
     $("#bt-submit")?.addEventListener("click", () => submitBatch(root));
+  }
+
+  // ---- batch rows that look like invoices already entered ----
+  const batchCand = (r) => ({
+    ref_number: r.f.ref_number || "", payee_name: r.f.payee_name || "",
+    amount: Number(r.f.amount) || 0, currency: r.f.currency || "IDR",
+  });
+  // the status-cell note: the surest match, and how many more there are
+  function batchDupHtml(r) {
+    const ms = r.dups || [];
+    if (!ms.length && !r.twin) return "";
+    const cand = batchCand(r);
+    const order = ["same", "number", "amount"];
+    const top = ms.slice().sort((a, b) => order.indexOf(dupKind(cand, a)) - order.indexOf(dupKind(cand, b)))[0];
+    const lines = [];
+    if (top) lines.push(`${DUP_SHORT[dupKind(cand, top)]} — ${dupWho(top)} · ${dupStatus(top)}${ms.length > 1 ? ` (+${ms.length - 1} more)` : ""}`);
+    if (r.twin) lines.push(`Same invoice number as ${r.twin} in this batch`);
+    return `<div class="paytiny dup-note">⚠ ${esc(lines.join(" · "))}</div>`;
+  }
+  // Check the given rows (default: every row that has been read and not yet
+  // saved) and write the result into their status cells in place — never by
+  // re-rendering the table, which would wipe a field somebody is typing in.
+  async function checkBatchDups(rows) {
+    rows = rows || (state.batchRows || []).filter((r) => r.status === "ready" || r.status === "error");
+    const found = await findDuplicates(rows.map(batchCand));
+    const first = {};
+    rows.forEach((r, i) => {
+      r.dups = dupCheckable(batchCand(r)) ? found[i] : [];
+      // the same invoice dropped in twice: the first copy stands, the repeats are flagged
+      const k = normRef(r.f.ref_number);
+      r.twin = k && first[k] ? first[k].file.name : null;
+      if (k && !first[k]) first[k] = r;
+      const cell = document.querySelector(`tr[data-id="${r.id}"] .bt-dup`);
+      if (cell) {
+        cell.innerHTML = batchDupHtml(r);
+        cell.closest("tr").classList.toggle("bt-flag", r.status !== "saved" && (r.dups.length > 0 || !!r.twin));
+      }
+    });
+    return rows.filter((r) => r.dups.length || r.twin);
   }
 
   // what the single forms do with a read document, applied to one row
@@ -784,18 +993,31 @@
       }
     };
     await Promise.all([worker(), worker()]);
+    await checkBatchDups();
     const n = rows.filter((x) => x.status === "ready").length;
     toast(`${n} of ${rows.length} file${rows.length === 1 ? "" : "s"} read — check the rows, then submit`);
   }
 
   async function submitBatch(root) {
     const rows = state.batchRows || [];
-    const todo = rows.filter((r) => r.status !== "saved" && r.status !== "reading" && r.f.payee_name && Number(r.f.amount) > 0);
+    let todo = rows.filter((r) => r.status !== "saved" && r.status !== "reading" && r.f.payee_name && Number(r.f.amount) > 0);
     if (!todo.length) { toast("Nothing ready to submit — each row needs a payee and an amount", "error"); return; }
     const flagged = todo.filter((r) => r.mismatch).length;
     if (flagged && !confirm(`${flagged} row${flagged === 1 ? "" : "s"} do${flagged === 1 ? "es" : ""} not add up to the printed invoice total.\n\nSubmit anyway? (Cancel to fix them first.)`)) return;
-    if (!confirm(`Submit ${todo.length} payment request${todo.length === 1 ? "" : "s"}?`)) return;
-    const msg = $("#bt-msg"); if (msg) { msg.className = "msg"; msg.textContent = "Submitting…"; }
+    let held = 0; // rows left on the page because they look like invoices already entered
+    const msg = $("#bt-msg"); if (msg) { msg.className = "msg"; msg.textContent = "Checking for invoices already entered…"; }
+    // anything that looks like an invoice already in the system is put to the
+    // person first; that answer also stands in for the plain "Submit N?" below
+    const dupRows = await checkBatchDups(todo);
+    if (dupRows.length) {
+      const answer = await askDuplicates(
+        dupRows.map((r) => ({ label: r.file.name, cand: batchCand(r), matches: r.dups, twin: r.twin })),
+        { total: todo.length, clean: todo.length - dupRows.length }
+      );
+      if (answer === "cancel") { if (msg) msg.textContent = ""; return; }
+      if (answer === "skip") { todo = todo.filter((r) => !dupRows.includes(r)); held = dupRows.length; }
+    } else if (!confirm(`Submit ${todo.length} payment request${todo.length === 1 ? "" : "s"}?`)) { if (msg) msg.textContent = ""; return; }
+    if (msg) { msg.className = "msg"; msg.textContent = "Submitting…"; }
     let ok = 0, failed = 0;
     for (const r of todo) {
       try {
@@ -844,7 +1066,13 @@
     const m2 = $("#bt-msg");
     if (m2) { m2.className = failed ? "msg error" : "msg ok"; m2.textContent = `${ok} request${ok === 1 ? "" : "s"} submitted${failed ? `, ${failed} failed — see the rows` : ""} ✔`; }
     toast(`${ok} payment request${ok === 1 ? "" : "s"} submitted${failed ? ` · ${failed} failed` : ""}`, failed ? "error" : "ok");
-    if (!failed) { state.batchRows = []; setTimeout(() => (location.hash = "#dashboard"), 900); }
+    if (held && !failed) {
+      // the submitted rows are done with; the held ones stay to be removed or sent
+      state.batchRows = rows.filter((r) => r.status !== "saved");
+      renderBatchForm(root);
+      const m3 = $("#bt-msg");
+      if (m3) { m3.className = "msg ok"; m3.textContent = `${ok} request${ok === 1 ? "" : "s"} submitted ✔ — ${held} left here with a warning. Remove ${held === 1 ? "it" : "them"} with ✕, or submit again to send ${held === 1 ? "it" : "them"} anyway.`; }
+    } else if (!failed) { state.batchRows = []; setTimeout(() => (location.hash = "#dashboard"), 900); }
   }
 
   // Send a file to the parse function and return the extracted data.
@@ -882,6 +1110,10 @@
           <label>Payee / Vendor name
             <input name="payee_name" required placeholder="Who receives the money" />
           </label>
+          <label>Invoice / receipt number <span class="hint">(optional)</span>
+            <input name="ref_number" placeholder="e.g. INV-2026-0815" />
+          </label>
+          <div class="full dup-box hidden" id="pr-dup"></div>
           <label>Amount
             <input name="amount" type="number" step="0.01" min="0" required placeholder="0" />
           </label>
@@ -902,7 +1134,7 @@
           <label>Bank account name
             <input name="bank_account_name" placeholder="Account holder name" />
           </label>
-          <label class="full">Bank account number
+          <label>Bank account number
             <input name="bank_account_number" placeholder="Account number to transfer to" />
           </label>
           <label class="full">Notes / details
@@ -935,7 +1167,16 @@
 
     $("#pr-parse").addEventListener("click", () => parseExpenseInvoice(pickedFiles(fileInput)[0]));
     $("#pr-form").addEventListener("submit", submitRequest);
+
+    const form = $("#pr-form");
+    form._dupCheck = wireDupNotice($("#pr-dup"), [form.ref_number, form.payee_name, form.amount, form.currency], () => expenseCand(form));
   }
+
+  // what the duplicate check compares for the expense form
+  const expenseCand = (form) => ({
+    ref_number: form.ref_number.value.trim(), payee_name: form.payee_name.value.trim(),
+    amount: Number(form.amount.value) || 0, currency: form.currency.value,
+  });
 
   // Fill the expense form from an attached invoice / bill.
   async function parseExpenseInvoice(file) {
@@ -961,6 +1202,7 @@
 
       const filled = [];
       if (setIfEmpty("payee_name", p.supplier)) filled.push("payee");
+      if (setIfEmpty("ref_number", p.ref_number)) filled.push("invoice no.");
 
       const cur = String(p.currency || "IDR").toUpperCase();
       if (![...form.currency.options].some((o) => o.value === cur)) form.currency.append(el(`<option>${esc(cur)}</option>`));
@@ -990,6 +1232,7 @@
         : "Nothing new to fill — the fields already have values.";
       msg.className = "msg ok";
       toast("✨ Invoice read");
+      if (form._dupCheck) form._dupCheck(); // the number just read may be one already entered
     } catch (err) {
       msg.textContent = friendlyError(err);
       msg.className = "msg error";
@@ -1015,6 +1258,8 @@
 
     btn.disabled = true;
     msg.className = "msg";
+    msg.textContent = "Checking for invoices already entered…";
+    if (!(await passDupCheck(expenseCand(form)))) { btn.disabled = false; msg.textContent = ""; return; }
     msg.textContent = "Submitting…";
 
     try {
@@ -1024,6 +1269,7 @@
         requester_id: state.user.id,
         title: form.title.value.trim(),
         payee_name: form.payee_name.value.trim(),
+        ref_number: form.ref_number.value.trim() || null,
         amount: Number(form.amount.value),
         currency: form.currency.value,
         transaction_date: form.transaction_date.value || null,
@@ -1080,6 +1326,7 @@
           <label>PO / Invoice number
             <input name="ref_number" placeholder="e.g. INV-2026-0815" />
           </label>
+          <div class="full dup-box hidden" id="sp-dup"></div>
           <label>Currency
             <select name="currency">${SP_CURRENCIES.map((c) => `<option ${c === "IDR" ? "selected" : ""}>${c}</option>`).join("")}</select>
           </label>
@@ -1188,7 +1435,16 @@
     $("#sp-parse").addEventListener("click", () => parseInvoice(pickedFiles(fi)[0]));
 
     $("#sp-form").addEventListener("submit", submitSupplier);
+
+    const form = $("#sp-form");
+    form._dupCheck = wireDupNotice($("#sp-dup"), [form.ref_number, form.payee_name, form.currency], () => supplierCand(form));
   }
+
+  // what the duplicate check compares for the supplier form
+  const supplierCand = (form) => ({
+    ref_number: form.ref_number.value.trim(), payee_name: form.payee_name.value.trim(),
+    amount: Math.round(spLineTotals() * 100) / 100, currency: form.currency.value,
+  });
 
   function spLineTotals() {
     let total = 0;
@@ -1262,6 +1518,7 @@
         form.currency.append(el(`<option>${esc(cur)}</option>`));
       }
       form.currency.value = cur;
+      if (form._dupCheck) form._dupCheck(); // the number just read may be one already entered
 
       const items = Array.isArray(parsed.items) ? parsed.items : [];
       if (!items.length) { msg.textContent = "No priced items found — enter them manually."; msg.className = "msg error"; return; }
@@ -1381,7 +1638,13 @@
       if (!ok) return;
     }
 
-    btn.disabled = true; msg.className = "msg"; msg.textContent = "Submitting…";
+    btn.disabled = true; msg.className = "msg"; msg.textContent = "Checking for invoices already entered…";
+    const dupCand = {
+      ref_number: form.ref_number.value.trim(), payee_name: form.payee_name.value.trim(),
+      amount: Math.round(total * 100) / 100, currency: cur,
+    };
+    if (!(await passDupCheck(dupCand))) { btn.disabled = false; msg.textContent = ""; return; }
+    msg.textContent = "Submitting…";
 
     // last-chance rate fetch so a foreign request never saves without an IDR estimate
     if (cur !== "IDR" && !form._idrEstimate) {
@@ -5520,7 +5783,7 @@
         ["Type", isSupplier ? "Supplier payment" : "Expenses payment"],
         [isSupplier ? "Supplier" : "Payee / Vendor", r.payee_name],
       ];
-      if (isSupplier && r.ref_number) rows.push(["PO / Invoice no", r.ref_number]);
+      if (r.ref_number) rows.push([isSupplier ? "PO / Invoice no" : "Invoice / receipt no", r.ref_number]);
       if (!opts.hidePrices) {
         if (r.idr_actual) {
           rows.push(["Amount paid (IDR)", money(r.idr_actual, "IDR") + (r.fx_rate_actual ? ` (1 ${r.currency} = ${Math.round(r.fx_rate_actual).toLocaleString()} IDR, excl. fees)` : "")]);

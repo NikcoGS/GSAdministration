@@ -233,6 +233,18 @@ details.batch-sec .card { margin: 8px 0 14px; }
   .selbar-actions { width: 100%; }
   .selbar-actions .btn-primary { flex: 1; }
 }
+/* "this invoice may already be in the system" — on the request forms and at submit */
+.dup-box {
+  padding: 10px 12px; border-radius: 10px;
+  background: var(--amber-bg); border: 1px solid #e2c489; color: #5c4210; font-size: 13px; line-height: 1.45;
+}
+.dup-box .dup-kind { font-weight: 700; }
+.dup-box .dup-kind + .dup-list { margin-top: 2px; }
+.dup-box .dup-list { margin: 0 0 6px; padding-left: 20px; }
+.dup-box .dup-list:last-child { margin-bottom: 0; }
+.dup-box .dup-entry-h { font-weight: 700; color: var(--ink); margin-bottom: 4px; word-break: break-word; }
+.dup-box .hint { display: block; margin-top: 4px; color: #7a5a1a; }
+.dup-note { color: var(--amber); font-weight: 600; max-width: 200px; margin-top: 4px; }
 .combined-note {
   margin-top: 12px; padding: 10px 12px; border-radius: 10px;
   background: #eef5fd; border: 1px solid #cbdcf3; color: #24406b; font-size: 13px; line-height: 1.45;
@@ -587,3 +599,4 @@ tr.nf-unk td:first-child { box-shadow: inset 3px 0 0 var(--red); }
 .batch-table input, .batch-table select { padding: 6px 8px; font-size: 13px; border-radius: 8px; }
 .batch-table input[type=date] { width: 150px; }
 tr.bt-saved td { opacity: .6; }
+tr.bt-flag td { background: var(--amber-bg); }
