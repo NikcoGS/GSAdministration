@@ -5444,14 +5444,22 @@
       }
     }
 
+    // Shows once a row is ticked: how many, what they come to, and the two
+    // decisions. It sits after the list and sticks to the bottom of the window,
+    // so the total stays in view however far down the ticking goes.
     const bulkBar = `
-      <div id="bulk-bar" class="toolbar hidden" style="gap:10px">
-        <span id="bulk-count" style="font-weight:700;font-size:13px"></span>
-        <button class="btn btn-success btn-sm" id="bulk-approve">✔ Approve selected</button>
-        <button class="btn btn-danger btn-sm" id="bulk-reject">✕ Reject selected</button>
+      <div id="bulk-bar" class="selbar hidden">
+        <div>
+          <div class="selbar-count" id="bulk-count"></div>
+          <div class="selbar-total" id="bulk-total"></div>
+        </div>
+        <div class="selbar-actions">
+          <button class="btn btn-success btn-sm" id="bulk-approve">✔ Approve selected</button>
+          <button class="btn btn-danger btn-sm" id="bulk-reject">✕ Reject selected</button>
+        </div>
       </div>`;
 
-    root.innerHTML = seg + `<div class="toolbar">${pills}</div>` + filterBar + bulkBar + body;
+    root.innerHTML = seg + `<div class="toolbar">${pills}</div>` + filterBar + body + bulkBar;
 
     $$(".seg button").forEach((b) =>
       b.addEventListener("click", () => {
@@ -5519,10 +5527,28 @@
     );
 
     // ---- multi-select approval ----
+    const rowById = {};
+    shown.forEach((r) => (rowById[r.id] = r));
     const updateBulk = () => {
-      const n = $$(".sel-row:checked", root).length;
+      const picked = $$(".sel-row:checked", root).map((c) => rowById[c.dataset.id]).filter(Boolean);
+      const n = picked.length;
       $("#bulk-bar").classList.toggle("hidden", n === 0);
       $("#bulk-count").textContent = `${n} selected`;
+      // what the ticked items come to: one figure per currency, plus a rupiah
+      // estimate of the lot when any of them is in a foreign currency
+      const totals = {};
+      let idr = 0, foreign = false, unknown = false;
+      picked.forEach((r) => {
+        const c = TYPES[mod].currency(r) || "IDR";
+        totals[c] = (totals[c] || 0) + Number(TYPES[mod].amount(r) || 0);
+        if (c !== "IDR") foreign = true;
+        const v = idrValue(mod, r);
+        if (v == null) unknown = true; else idr += v;
+      });
+      $("#bulk-total").innerHTML = n
+        ? "Total " + Object.entries(totals).map(([c, v]) => esc(money(v, c))).join(" + ") +
+          (foreign ? `<span class="fx-hint">≈ ${esc(money(idr, "IDR"))} est.${unknown ? " + unknown" : ""}</span>` : "")
+        : "";
     };
     $$(".sel-row", root).forEach((c) => c.addEventListener("change", updateBulk));
     const selAll = $(".sel-all", root);

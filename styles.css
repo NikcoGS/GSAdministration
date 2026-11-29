@@ -232,6 +232,7 @@ details.batch-sec .card { margin: 8px 0 14px; }
   .selbar { bottom: 8px; padding: 10px 12px; }
   .selbar-actions { width: 100%; }
   .selbar-actions .btn-primary { flex: 1; }
+  #bulk-bar .selbar-actions .btn { flex: 1; }
 }
 /* "this invoice may already be in the system" — on the request forms and at submit */
 .dup-box {
