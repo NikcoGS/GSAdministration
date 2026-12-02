@@ -4387,7 +4387,9 @@
       it.state = r.paid_at ? "paid" : r.status === "approved" ? "unpaid" : r.status;
       it.lines = it.type === "petty" ? linesByClaim[r.id] || [] : [];
       it.batch = r.batch_id ? batchMap[r.batch_id] || null : null;
-      it.paidOn = (it.batch && it.batch.paid_date) || (r.paid_at ? String(r.paid_at).slice(0, 10) : "");
+      // only a settled item has a pay date — a part-paid one carries the batch
+      // of its last transfer but is still owed
+      it.paidOn = r.paid_at ? (it.batch && it.batch.paid_date) || String(r.paid_at).slice(0, 10) : "";
       it.detail =
         it.type === "trip"
           ? [r.vehicle_option, r.total_km != null ? `${r.total_km} km` : "", (r.claim_items || []).join("/"), r.claim_items_other]
@@ -5740,6 +5742,25 @@
   }
   const isPartiallyPaid = (r) => paidSoFar(r) > 0 && !r.paid_at;
 
+  // Trip and petty cash claims can be part-paid once the database has the
+  // claim_allocations table (setup-claim-part-payments.sql). Asked before a
+  // payment is written, never after: until it is there a claim can only be
+  // settled in full, as it always was. Only a yes is remembered, so the app
+  // picks the table up as soon as the script has been run.
+  const isClaimType = (type) => type === "trip" || type === "petty";
+  async function claimPartPayReady() {
+    if (state.claimPartPay) return true;
+    try {
+      const { error } = await sb.from("claim_allocations").select("id").limit(1);
+      state.claimPartPay = !error;
+    } catch (_e) { state.claimPartPay = false; }
+    return state.claimPartPay;
+  }
+  // one row of claim_allocations
+  const claimAllocRow = (batchId, type, id, amount) => ({
+    batch_id: batchId, trip_id: type === "trip" ? id : null, petty_id: type === "petty" ? id : null, amount,
+  });
+
   // The account an item is finally paid into: the supplier's for a payment
   // request, the requester's own rekening for a reimbursement. Items with the
   // same key go to one payee; different keys are different payees.
@@ -6003,13 +6024,15 @@
     }
 
     let slipsInHistory = false; // history already links each transfer's slip
-    // Payment history: every transfer applied to this invoice
-    if (type === "payment" && !opts.hidePrices && (paidSoFar(r) > 0 || r.paid_at)) {
-      const { data: allocs } = await sb
-        .from("payment_allocations")
-        .select("amount,created_at,batch_id")
-        .eq("payment_request_id", r.id)
-        .order("created_at");
+    // Payment history: every transfer applied to this invoice or claim
+    const isClaim = isClaimType(type);
+    let claimAllocs = null; // a claim's transfers; stays null while the claims table is not installed
+    if ((isClaim || !opts.hidePrices) && (paidSoFar(r) > 0 || r.paid_at)) {
+      const { data: allocs, error: allocErr } = await (isClaim
+        ? sb.from("claim_allocations").select("amount,created_at,batch_id").eq(type === "trip" ? "trip_id" : "petty_id", r.id)
+        : sb.from("payment_allocations").select("amount,created_at,batch_id").eq("payment_request_id", r.id)
+      ).order("created_at");
+      if (isClaim && !allocErr) claimAllocs = allocs || [];
       if (allocs && allocs.length) {
         const bIds = [...new Set(allocs.map((a) => a.batch_id).filter(Boolean))];
         const bMap = {};
@@ -6087,7 +6110,7 @@
       if (bt) {
         const slot2 = card.querySelector("#file-slot");
         const bits = [];
-        if (bt.paid_date) bits.push("paid " + fmtDate(bt.paid_date));
+        if (bt.paid_date) bits.push((r.paid_at ? "paid " : "part-paid — last transfer ") + fmtDate(bt.paid_date));
         // a transfer that also paid other items: its total is not this item's figure
         const coversMore =
           (bt.currency || "IDR") === (TYPES[type].currency(r) || "IDR") &&
@@ -6100,6 +6123,15 @@
           const fix = el('<button class="btn btn-ghost btn-sm">✏️ Correct payment</button>');
           fix.addEventListener("click", () => openEditBatch(bt));
           slot2.append(fix);
+        }
+        // A claim settled before claims could be part-paid was stamped paid in
+        // full whatever the transfer covered. This records what was really
+        // sent and puts the rest back in Disburse.
+        if (canAny(["approval", "disburse"]) && isClaim && r.paid_at && claimAllocs && !claimAllocs.length &&
+            Number(TYPES[type].amount(r)) > 0) {
+          const short = el('<button class="btn btn-ghost btn-sm" title="The transfer covered only part of this claim">↩︎ Not paid in full</button>');
+          short.addEventListener("click", () => openClaimShortfall(type, r, bt));
+          slot2.append(short);
         }
         const slips = slipsInHistory ? [] : filesOf(bt, "proof_path");
         for (const [k, p] of slips.entries()) {
@@ -6278,7 +6310,7 @@
           ? `<div class="combined-note">🔀 <b>Combined payment</b> — these items go to ${payees} different accounts. Record the one transfer that covered them all. Every item below is marked paid on that date and shares the receipts attached here.</div>`
           : ""}
         <div class="alloc-box">
-          <div class="alloc-head"><span>Invoice</span><span>Outstanding</span><span>Paying now</span></div>
+          <div class="alloc-head"><span>Item</span><span>Outstanding</span><span>Paying now</span></div>
           ${items
             .map((it, i) => {
               const rem = remainingOf(it.type, it.r);
@@ -6292,15 +6324,16 @@
                     ${partial ? `<div class="paytiny">already paid ${money(paidSoFar(it.r), cur)} of ${money(TYPES[it.type].amount(it.r), cur)}</div>` : ""}
                   </span>
                   <span class="amount">${money(rem, cur)}</span>
-                  <input type="number" class="alloc-amt" data-i="${i}" step="0.01" min="0" max="${rem}" value="${rem}" />
+                  <input type="number" class="alloc-amt" data-i="${i}" data-kind="${it.type}" data-full="${rem}" step="0.01" min="0" max="${rem}" value="${rem}" />
                 </div>`;
             })
             .join("")}
           <p class="hint" style="margin:6px 2px 0">${
             items.every((it) => remainingOf(it.type, it.r) === 0)
               ? "Nothing outstanding — saving records a zero settlement and closes this off."
-              : "Pay less than the outstanding amount to record a deposit or instalment — the invoice stays open for the balance."
+              : "Pay less than the outstanding amount to record a deposit or instalment — the item stays in Disburse for the balance."
           }</p>
+          <p class="hint hidden" id="claim-lock-note" style="margin:6px 2px 0;color:var(--amber)">Trip and petty cash claims can only be paid in full until the database update is run (setup-claim-part-payments.sql).</p>
         </div>
         <div class="form-grid" style="margin-top:16px">
           <label>Payment date
@@ -6364,6 +6397,19 @@
       amountInput.value = Math.round(sum * 100) / 100;
     };
     $$(".alloc-amt", card).forEach((i) => i.addEventListener("input", syncAllocTotal));
+    // Without the claims table a claim cannot hold a balance: fix those lines
+    // at the full amount, so nothing is typed that the save would ignore.
+    if (items.some((it) => isClaimType(it.type)))
+      claimPartPayReady().then((ready) => {
+        if (ready || !card.isConnected) return;
+        $$(".alloc-amt", card).filter((i) => isClaimType(i.dataset.kind)).forEach((i) => {
+          i.value = i.dataset.full;
+          i.readOnly = true;
+          i.title = "Claims can only be paid in full until the database update is run";
+        });
+        card.querySelector("#claim-lock-note").classList.remove("hidden");
+        syncAllocTotal();
+      });
 
     verifyBtn.addEventListener("click", () => verifyPaymentProof(card, pickedFiles(fileInput)[0], items));
     card.querySelector("#pay-save").addEventListener("click", () => savePayment(card, items, pickedFiles(fileInput)));
@@ -6539,6 +6585,70 @@
     });
   }
 
+  // --------------------------------------------------------------------------
+  //  A claim marked paid in full although the transfer covered only part of
+  //  it. Recording what was really sent is all it takes: the database then
+  //  sees the claim is not covered, clears its paid date, and it is back in
+  //  Disburse with the balance — still linked to the transfer it came from.
+  // --------------------------------------------------------------------------
+  function openClaimShortfall(type, r, bt) {
+    const cur = TYPES[type].currency(r) || "IDR";
+    const full = Number(TYPES[type].amount(r) || 0);
+    const round2 = (v) => Math.round(v * 100) / 100;
+    const card = el(`
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
+          <div>
+            <h3 style="margin:0 0 4px">Not paid in full</h3>
+            <span class="paytiny">${esc(TYPES[type].title(r))} · ${money(full, cur)}${
+              bt && bt.paid_date ? " · transfer of " + esc(fmtDate(bt.paid_date)) : ""
+            }</span>
+          </div>
+          <button class="btn btn-ghost btn-sm" data-close>✕</button>
+        </div>
+        <form id="cs-form" style="margin-top:14px">
+          <label>How much of that transfer went to this claim
+            <input name="paid" type="number" step="0.01" min="0" max="${full}" required />
+          </label>
+          <p class="hint" id="cs-left" style="margin-top:8px"></p>
+          <div class="modal-actions">
+            <button type="submit" class="btn btn-primary">Save — put the rest back in Disburse</button>
+            <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+          </div>
+          <p id="cs-msg" class="msg"></p>
+        </form>
+      </div>`);
+    openModal(card);
+
+    const input = card.querySelector("input[name=paid]");
+    const left = card.querySelector("#cs-left");
+    const show = () => {
+      const v = Number(input.value);
+      left.textContent =
+        input.value === "" || Number.isNaN(v) ? "The rest of the claim goes back to Disburse as still to pay."
+        : v >= full ? "That is the whole claim — nothing would be left to pay."
+        : `${money(round2(full - v), cur)} will be back in Disburse as still to pay.`;
+    };
+    input.addEventListener("input", show);
+    show();
+
+    card.querySelector("#cs-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = card.querySelector("#cs-msg");
+      const v = round2(Number(input.value));
+      if (input.value === "" || Number.isNaN(v) || v < 0 || v >= full) {
+        msg.textContent = `Enter an amount below ${money(full, cur)}.`; msg.className = "msg error"; return;
+      }
+      msg.className = "msg"; msg.textContent = "Saving…";
+      const { error } = await sb.from("claim_allocations").insert(claimAllocRow(r.batch_id, type, r.id, v));
+      if (error) { msg.textContent = friendlyError(error); msg.className = "msg error"; return; }
+      state.expAll = null;
+      closeModal();
+      toast(`${money(round2(full - v), cur)} is back in Disburse as still to pay`);
+      route();
+    });
+  }
+
   // apply the realized IDR value (excl. fees) to one foreign-currency request
   // Paid items record what actually left the bank; unpaid ones only an estimate.
   async function repriceToIdr(r, idrPaid) {
@@ -6584,6 +6694,8 @@
     msg.className = "msg"; msg.textContent = "Saving payment…";
 
     try {
+      // settled before anything is written: can a claim keep a balance yet?
+      const claimPartPay = items.some((it) => isClaimType(it.type)) ? await claimPartPayReady() : false;
       const proofPaths = await uploadAll("payment-proofs", files);
 
       const { data: batch, error: bErr } = await sb
@@ -6610,12 +6722,14 @@
       const allocations = items
         .map((it, i) => ({
           it,
-          amount: allocInputs[i] ? Number(allocInputs[i].value) || 0 : remainingOf(it.type, it.r),
+          // a claim that cannot hold a balance yet is always paid in full
+          amount: isClaimType(it.type) && !claimPartPay ? remainingOf(it.type, it.r)
+            : allocInputs[i] ? Number(allocInputs[i].value) || 0 : remainingOf(it.type, it.r),
         }))
         // keep zero rows when there is nothing left to pay — that is how a
         // zero-value invoice gets closed off
         .filter((a) => a.amount > 0 || remainingOf(a.it.type, a.it.r) === 0);
-      if (!allocations.length) throw new Error("Enter how much is being paid against at least one invoice.");
+      if (!allocations.length) throw new Error("Enter how much is being paid against at least one item.");
 
       const payments = allocations.filter((a) => a.it.type === "payment");
       if (payments.length) {
@@ -6625,12 +6739,22 @@
         if (aErr) throw aErr;
       }
 
-      // trip and petty claims are settled in full — they have no balance concept
-      const stamp = { paid_at: new Date(paidDate + "T12:00:00").toISOString(), paid_by: state.user.id, batch_id: batch.id };
+      // Trip and petty cash claims: the same record of how much of this
+      // transfer went to each one. The database marks a claim paid only when
+      // it is fully covered, so a part-paid claim stays in Disburse with its
+      // balance. Before the claims table exists they are stamped paid in full.
+      const claims = allocations.filter((a) => a.it.type !== "payment");
+      if (claims.length && claimPartPay) {
+        const { error: cErr } = await sb.from("claim_allocations").insert(
+          claims.map((a) => claimAllocRow(batch.id, a.it.type, a.it.r.id, a.amount))
+        );
+        if (cErr) throw cErr;
+      }
+      const stamp = claimPartPay
+        ? { paid_by: state.user.id, batch_id: batch.id }
+        : { paid_at: new Date(paidDate + "T12:00:00").toISOString(), paid_by: state.user.id, batch_id: batch.id };
       const byType = {};
-      allocations
-        .filter((a) => a.it.type !== "payment")
-        .forEach((a) => (byType[a.it.type] = byType[a.it.type] || []).push(a.it.r.id));
+      claims.forEach((a) => (byType[a.it.type] = byType[a.it.type] || []).push(a.it.r.id));
       for (const [type, ids] of Object.entries(byType)) {
         const { error: uErr } = await sb.from(TYPES[type].table).update(stamp).in("id", ids);
         if (uErr) throw uErr;
@@ -6680,8 +6804,12 @@
       state.purchAll = null; state.expAll = null; // purchasing book must reload
       syncToGoogleSheet({ silent: true });
 
+      // an item paid short of what it owed is not "paid": say where the rest is
+      const short = allocations.filter((a) => a.amount < remainingOf(a.it.type, a.it.r) - 0.01).length;
       closeModal();
-      toast("Payment saved — marked paid 💸");
+      toast(short
+        ? `Payment saved — ${short} item${short === 1 ? "" : "s"} part-paid, the balance stays in Disburse`
+        : "Payment saved — marked paid 💸");
       route();
     } catch (err) {
       msg.textContent = friendlyError(err);
