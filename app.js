@@ -2198,6 +2198,40 @@
     `</div>`;
 
   // ==========================================================================
+  //  RECEIVING — part of an order
+  //  A receiving is not all-or-nothing: each arrival of goods is recorded as a
+  //  delivery (receiving_deliveries + receiving_delivery_lines) and the
+  //  receiving stays "partial" until everything has come, or until it is
+  //  closed because the rest is not coming. A database trigger keeps
+  //  receiving_lines.received_qty and the receiving's status in step.
+  //  Needs setup-partial-receiving.sql — until that has been run the app keeps
+  //  the old rule: every item ticked, then confirm.
+  // ==========================================================================
+  async function partialRecvReady() {
+    if (state.partialRecv) return true;
+    try {
+      const { error } = await sb.from("receiving_deliveries").select("id").limit(1);
+      state.partialRecv = !error;
+    } catch (_e) { state.partialRecv = false; }
+    return state.partialRecv;
+  }
+  const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+  const fmtQty = (n) => String(round2(n));
+  // how many of a line have been received so far. Without the received_qty
+  // column (script not run yet) a confirmed receiving's ticked lines came in full.
+  const recvGot = (r, l) =>
+    l.received_qty == null
+      ? (r.status === "confirmed" && l.checked ? Number(l.qty) : 0)
+      : Number(l.received_qty);
+  const recvLeft = (r, l) => Math.max(0, round2(Number(l.qty) - recvGot(r, l)));
+  const recvLabel = (r) =>
+    r.status === "pending" ? "to check"
+    : r.status === "partial" ? "partly received"
+    : r.closed_short ? "closed incomplete" : "confirmed";
+  const recvBadge = (r) =>
+    `<span class="badge ${r.status === "confirmed" && r.closed_short ? "short" : r.status}">${recvLabel(r)}</span>`;
+
+  // ==========================================================================
   //  VIEW: RECEIVING (list)
   // ==========================================================================
   async function renderReceiving() {
@@ -2296,7 +2330,7 @@
               <td>${esc(r.location)}</td>
               <td>${esc(userName(r.created_by))}</td>
               <td>${esc(userName(r.assigned_to))}</td>
-              <td><span class="badge ${r.status}">${r.status === "pending" ? "to check" : r.status}</span></td>
+              <td>${recvBadge(r)}</td>
             </tr>`
           )
           .join("")}</tbody></table></div>`;
@@ -2598,14 +2632,16 @@
   async function openReceivingDetail(r) {
     const isAssignee = r.assigned_to === state.user.id;
     const isAdmin = state.profile.role === "admin";
-    const canCheck = (isAssignee || isAdmin) && r.status === "pending";
+    const isOpen = r.status === "pending" || r.status === "partial";
+    const canCheck = (isAssignee || isAdmin) && isOpen;
+    const partial = await partialRecvReady();
 
     const card = el(`
       <div>
         <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
           <div>
             <h3 style="margin:0 0 4px">📥 ${esc(r.ref_number || "Receiving")}</h3>
-            <span class="badge ${r.status}">${r.status === "pending" ? "to check" : r.status}</span>
+            ${recvBadge(r)}
           </div>
           <button class="btn btn-ghost btn-sm" data-close>✕</button>
         </div>
@@ -2616,11 +2652,13 @@
           <div class="detail-row"><span class="k">Assigned checker</span><span class="v">${esc(userName(r.assigned_to))}</span></div>
           ${r.payment_request_id ? '<div class="detail-row"><span class="k">Source</span><span class="v">📦 From approved supplier purchase</span></div>' : ""}
           ${r.notes ? `<div class="detail-row"><span class="k">Notes</span><span class="v">${esc(r.notes)}</span></div>` : ""}
-          ${r.status === "confirmed" ? `<div class="detail-row"><span class="k">Confirmed</span><span class="v">${esc(userName(r.confirmed_by))} · ${fmtDate(r.confirmed_at)}</span></div>` : ""}
+          ${r.status === "confirmed" ? `<div class="detail-row"><span class="k">${r.closed_short ? "Closed with items missing" : "Confirmed"}</span><span class="v">${esc(userName(r.confirmed_by))} · ${fmtDate(r.confirmed_at)}</span></div>` : ""}
         </div>
         <div id="recv-attach" class="chips" style="margin-top:12px"></div>
         <div class="check-progress" id="recv-progress"></div>
+        <p class="hint hidden" id="recv-hint" style="margin:0 0 8px"></p>
         <div id="recv-checklist"></div>
+        <div id="recv-deliveries"></div>
         <div id="detail-actions" class="modal-actions"></div>
         <p id="detail-msg" class="msg"></p>
       </div>`);
@@ -2676,57 +2714,273 @@
       .from("receiving_lines").select("*").eq("order_id", r.id).order("position");
     if (error) { card.querySelector("#recv-checklist").innerHTML = errorBox(error.message); return; }
 
+    // every arrival of goods recorded so far, oldest first
+    let deliveries = [];
+    if (partial) {
+      const { data: ds } = await sb
+        .from("receiving_deliveries").select("*").eq("order_id", r.id).order("received_at");
+      deliveries = ds || [];
+      if (deliveries.length) {
+        const { data: dl } = await sb
+          .from("receiving_delivery_lines").select("*").in("delivery_id", deliveries.map((d) => d.id));
+        deliveries.forEach((d, i) => {
+          d.n = i + 1;
+          d.lines = (dl || []).filter((x) => x.delivery_id === d.id);
+        });
+      }
+    }
+
     const listBox = card.querySelector("#recv-checklist");
     const progress = card.querySelector("#recv-progress");
     const actions = card.querySelector("#detail-actions");
     const msg = card.querySelector("#detail-msg");
+    const hint = card.querySelector("#recv-hint");
+
+    const got = (l) => recvGot(r, l);
+    const left = (l) => recvLeft(r, l);
+    const unitOf = (l) => (l.unit ? " " + l.unit : "");
+    // what the checker has counted for the delivery being checked now:
+    // everything still outstanding, unless a different number was typed
+    const counted = (l) => {
+      const c = partial && l.count_qty != null ? round2(l.count_qty) : left(l);
+      return c > 0 ? c : 0;
+    };
+    const openLines = () => lines.filter((l) => left(l) > 0);
+
+    // after anything that changes the receiving: refresh the list behind and
+    // show this receiving again as it now stands
+    const refresh = async (text) => {
+      toast(text);
+      route();
+      const { data: fresh } = await sb.from("receiving_orders").select("*").eq("id", r.id).maybeSingle();
+      if (fresh) openReceivingDetail(fresh); else closeModal();
+    };
 
     let confirmBtn = null;
     const updateProgress = () => {
-      const done = lines.filter((l) => l.checked).length;
-      progress.textContent = `Checked ${done} of ${lines.length} items`;
-      if (confirmBtn) confirmBtn.disabled = done !== lines.length;
+      const open = openLines();
+      const ticked = open.filter((l) => l.checked);
+      const full = lines.length - open.length;
+      progress.textContent = isOpen
+        ? `Checked ${ticked.length} of ${open.length} item${open.length === 1 ? "" : "s"}` +
+          (full ? ` · ${full} already received` : "")
+        : open.length
+          ? `${full} of ${lines.length} items received in full`
+          : lines.length === 1 ? "The item was received" : `All ${lines.length} items received`;
+      if (!confirmBtn) return;
+      const whole = ticked.length === open.length && ticked.every((l) => counted(l) >= left(l));
+      confirmBtn.textContent = !partial || !ticked.length || whole ? "✔ Confirm receiving" : "✔ Confirm part received";
+      confirmBtn.disabled = partial ? !ticked.length : !whole;
     };
 
     lines.forEach((l) => {
+      const rest = left(l);
+      const had = got(l);
+      const ordered = Number(l.qty);
+
+      // nothing more to come on this line, or the receiving is closed
+      if (rest <= 0 || !isOpen) {
+        const full = rest <= 0;
+        listBox.append(el(`
+          <div class="check-line ${full ? (isOpen ? "got" : "done") : ""}">
+            <span class="cl-mark">${full ? "✔" : "✕"}</span>
+            <span class="cl-text"><span class="cl-name">${esc(l.item_name)}</span>${
+              full ? "" : `<span class="cl-sub">${had > 0 ? `${esc(fmtQty(rest))}${esc(unitOf(l))} not received` : "not received"}</span>`
+            }</span>
+            <span class="cl-qty">${
+              had === ordered
+                ? `${esc(fmtQty(ordered))}${esc(unitOf(l))}`
+                : `${esc(fmtQty(had))} of ${esc(fmtQty(ordered))}${esc(unitOf(l))}`
+            }</span>
+          </div>`));
+        return;
+      }
+
+      const typed = canCheck && partial;
       const row = el(`
-        <label class="check-line ${l.checked ? "done" : ""}">
-          <input type="checkbox" ${l.checked ? "checked" : ""} ${canCheck ? "" : "disabled"} />
-          <span class="cl-name">${esc(l.item_name)}</span>
-          <span class="cl-qty">${esc(l.qty)} ${esc(l.unit || "")}</span>
-        </label>`);
+        <div class="check-line">
+          <label class="cl-main">
+            <input type="checkbox" ${canCheck ? "" : "disabled"} />
+            <span class="cl-text"><span class="cl-name">${esc(l.item_name)}</span>${
+              had > 0 ? `<span class="cl-sub">${esc(fmtQty(had))} of ${esc(fmtQty(ordered))}${esc(unitOf(l))} received earlier</span>` : ""
+            }</span>
+          </label>
+          <span class="cl-qty">${
+            typed
+              ? `<input type="number" class="cl-count" min="0" step="any" inputmode="decimal" aria-label="How many arrived" /> of ${esc(fmtQty(rest))}${esc(unitOf(l))}`
+              : `<span class="cl-static"></span>`
+          }</span>
+        </div>`);
+      const box = row.querySelector("input[type=checkbox]");
+      const num = row.querySelector(".cl-count");
+      const fixed = row.querySelector(".cl-static");
+
+      const paint = () => {
+        const on = !!l.checked;
+        box.checked = on;
+        row.classList.toggle("done", on);
+        row.classList.toggle("short", on && counted(l) < rest);
+        if (num) num.value = fmtQty(on ? counted(l) : rest);
+        if (fixed) {
+          fixed.textContent = on && counted(l) !== rest
+            ? `${fmtQty(counted(l))} of ${fmtQty(rest)}${unitOf(l)}`
+            : `${fmtQty(rest)}${unitOf(l)}`;
+        }
+        updateProgress();
+      };
+      // the tick and the count are saved as the checker goes, so a reload or
+      // a second person opening the receiving sees the same progress
+      const save = async (checked, count) => {
+        const patch = { checked };
+        if (partial) patch.count_qty = checked && count !== rest ? count : null;
+        const { error: uErr } = await sb.from("receiving_lines").update(patch).eq("id", l.id);
+        if (uErr) { toast(friendlyError(uErr), "error"); return; }
+        l.checked = checked;
+        if (partial) l.count_qty = patch.count_qty;
+      };
+
       if (canCheck) {
-        row.querySelector("input").addEventListener("change", async (ev) => {
-          const val = ev.target.checked;
-          const { error: uErr } = await sb.from("receiving_lines").update({ checked: val }).eq("id", l.id);
-          if (uErr) { ev.target.checked = !val; toast(friendlyError(uErr), "error"); return; }
-          l.checked = val;
-          row.classList.toggle("done", val);
-          updateProgress();
+        box.addEventListener("change", async () => {
+          const v = num ? round2(num.value) : rest;
+          await save(box.checked, v > 0 ? v : rest);
+          paint();
         });
+        if (num) {
+          // typing a number ticks the line; zero (or nothing) unticks it
+          num.addEventListener("change", async () => {
+            const v = round2(num.value);
+            if (v > 0) await save(true, v); else await save(false, rest);
+            paint();
+          });
+        }
       }
       listBox.append(row);
+      paint();
     });
 
     if (canCheck) {
+      hint.classList.remove("hidden");
+      if (partial) {
+        hint.textContent = "Tick what has arrived. Where fewer came than ordered, change the number — the receiving stays open for the rest.";
+      } else if (isAdmin) {
+        hint.textContent = "Receiving part of an order needs the database update setup-partial-receiving.sql. Until it has been run, every item must be ticked before confirming.";
+      } else {
+        hint.classList.add("hidden");
+      }
+
       confirmBtn = el('<button class="btn btn-success">✔ Confirm receiving</button>');
       confirmBtn.addEventListener("click", async () => {
+        const open = openLines();
+        const ticked = open.filter((l) => l.checked);
+        if (!ticked.length) return;
+
+        // before the database update: all items at once, as it always was
+        if (!partial) {
+          confirmBtn.disabled = true;
+          msg.className = "msg"; msg.textContent = "Confirming…";
+          const { error: cErr } = await sb.from("receiving_orders").update({
+            status: "confirmed",
+            confirmed_by: state.user.id,
+            confirmed_at: new Date().toISOString(),
+          }).eq("id", r.id);
+          if (cErr) { msg.textContent = cErr.message; msg.className = "msg error"; confirmBtn.disabled = false; return; }
+          closeModal();
+          toast("Receiving confirmed ✔");
+          route();
+          return;
+        }
+
+        const rows = ticked.map((l) => ({ l, qty: counted(l), rest: left(l) })).filter((x) => x.qty > 0);
+        if (!rows.length) return;
+        const short = rows.filter((x) => x.qty < x.rest);
+        const over = rows.filter((x) => x.qty > x.rest);
+        const absent = open.filter((l) => !l.checked);
+        const remains = short.length + absent.length > 0;
+
+        // anything other than "all of it, exactly" is read back before saving
+        if (remains || over.length) {
+          const say = (list) => [
+            ...list.slice(0, 8).map((x) => ` • ${x.l.item_name} — ${fmtQty(x.qty)} of ${fmtQty(x.rest)}${unitOf(x.l)}`),
+            ...(list.length > 8 ? [` • …and ${list.length - 8} more`] : []),
+          ];
+          const exact = rows.length - short.length - over.length;
+          const text = [remains ? "Not everything has arrived. Record what came?" : "Record this delivery?", ""];
+          if (exact) text.push(`Arrived in full: ${exact} item${exact === 1 ? "" : "s"}`);
+          if (short.length) text.push("Arrived short:", ...say(short));
+          if (over.length) text.push("More than ordered:", ...say(over));
+          if (absent.length) text.push(`Not arrived: ${absent.length} item${absent.length === 1 ? "" : "s"}`);
+          if (remains) text.push("", "The receiving stays open for the rest.");
+          if (!confirm(text.join("\n"))) return;
+        }
+
         confirmBtn.disabled = true;
-        msg.className = "msg"; msg.textContent = "Confirming…";
-        const { error: cErr } = await sb.from("receiving_orders").update({
-          status: "confirmed",
-          confirmed_by: state.user.id,
-          confirmed_at: new Date().toISOString(),
-        }).eq("id", r.id);
-        if (cErr) { msg.textContent = cErr.message; msg.className = "msg error"; confirmBtn.disabled = false; return; }
+        msg.className = "msg"; msg.textContent = "Saving…";
+        let deliveryId = null;
+        try {
+          const { data: d, error: dErr } = await sb
+            .from("receiving_deliveries")
+            .insert({ order_id: r.id, received_by: state.user.id })
+            .select().single();
+          if (dErr) throw dErr;
+          deliveryId = d.id;
+          const { error: lErr } = await sb.from("receiving_delivery_lines").insert(
+            rows.map((x) => ({ delivery_id: d.id, line_id: x.l.id, qty: x.qty }))
+          );
+          if (lErr) throw lErr;
+        } catch (err) {
+          // a delivery with no lines would be an empty record: take it back
+          if (deliveryId) await sb.from("receiving_deliveries").delete().eq("id", deliveryId);
+          msg.textContent = friendlyError(err); msg.className = "msg error";
+          confirmBtn.disabled = false;
+          return;
+        }
+        if (remains) { refresh("Delivery recorded — the receiving stays open for the rest"); return; }
         closeModal();
         toast("Receiving confirmed ✔");
-        renderReceiving();
+        route();
       });
       actions.append(confirmBtn);
+
+      // the supplier will not send the rest
+      if (partial && r.status === "partial") {
+        const shut = el('<button class="btn btn-ghost">Close — the rest is not coming</button>');
+        shut.addEventListener("click", async () => {
+          const open = openLines();
+          if (open.some((l) => l.checked)) {
+            msg.textContent = "Some items are ticked but not confirmed yet — confirm them first, or untick them.";
+            msg.className = "msg error";
+            return;
+          }
+          if (!confirm(`Close this receiving with ${open.length} item${open.length === 1 ? "" : "s"} not fully received?\n\nUse this when the supplier will not send the rest. It can be reopened later.`)) return;
+          shut.disabled = true;
+          const { error: cErr } = await sb.from("receiving_orders").update({
+            status: "confirmed",
+            closed_short: true,
+            confirmed_by: state.user.id,
+            confirmed_at: new Date().toISOString(),
+          }).eq("id", r.id);
+          if (cErr) { msg.textContent = friendlyError(cErr); msg.className = "msg error"; shut.disabled = false; return; }
+          refresh("Receiving closed — the missing items are on the report");
+        });
+        actions.append(shut);
+      }
     }
 
-    if (r.status === "confirmed") {
+    // closed with items missing, and they turned up after all
+    if (partial && r.status === "confirmed" && r.closed_short && (isAssignee || isAdmin)) {
+      const again = el('<button class="btn btn-ghost">↩︎ Reopen</button>');
+      again.addEventListener("click", async () => {
+        again.disabled = true;
+        const { error: oErr } = await sb.from("receiving_orders").update({
+          status: "partial", closed_short: false, confirmed_by: null, confirmed_at: null,
+        }).eq("id", r.id);
+        if (oErr) { msg.textContent = friendlyError(oErr); msg.className = "msg error"; again.disabled = false; return; }
+        refresh("Receiving reopened");
+      });
+      actions.append(again);
+    }
+
+    if (r.status !== "pending") {
       const printBtn = el('<button class="btn btn-primary">🖨️ Print report</button>');
       printBtn.addEventListener("click", () => printReceivingReport(r, lines));
       actions.append(printBtn);
@@ -2738,27 +2992,132 @@
         if (!confirm("Delete this receiving order?")) return;
         const { error: dErr } = await sb.from("receiving_orders").delete().eq("id", r.id);
         if (dErr) { toast(friendlyError(dErr), "error"); return; }
-        closeModal(); toast("Deleted"); renderReceiving();
+        closeModal(); toast("Deleted"); route();
       });
       actions.append(del);
+    }
+
+    // each arrival of goods, with its own report for Odoo
+    if (deliveries.length) {
+      const delBox = card.querySelector("#recv-deliveries");
+      delBox.innerHTML =
+        '<div class="check-progress">Deliveries recorded</div>' +
+        deliveries
+          .map((d) => {
+            const n = d.lines.length;
+            const mayUndo = isAdmin || d.received_by === state.user.id;
+            return `<div class="deliv-row" data-id="${d.id}">
+              <span><b>Delivery ${d.n}</b> · ${fmtDate(d.received_at)} · ${esc(userName(d.received_by))} · ${n} item${n === 1 ? "" : "s"}</span>
+              <span class="dv-act">
+                <button class="btn btn-ghost btn-sm dv-print" title="Goods Received Report for this delivery">🖨️ Report</button>
+                ${mayUndo ? '<button class="btn btn-ghost btn-sm dv-undo" title="Recorded by mistake — take it back">↩︎ Undo</button>' : ""}
+              </span>
+            </div>`;
+          })
+          .join("");
+      $$(".deliv-row", delBox).forEach((rowEl) => {
+        const d = deliveries.find((x) => x.id === rowEl.dataset.id);
+        rowEl.querySelector(".dv-print").addEventListener("click", () =>
+          printReceivingReport(r, lines, { delivery: d, deliveries })
+        );
+        const undo = rowEl.querySelector(".dv-undo");
+        if (undo) {
+          undo.addEventListener("click", async () => {
+            if (!confirm(`Undo delivery ${d.n} of ${fmtDate(d.received_at)}?\n\nIts items go back to "still to receive"${r.status === "confirmed" ? " and the receiving is reopened" : ""}. Use this only when it was recorded by mistake.`)) return;
+            undo.disabled = true;
+            const { error: uErr } = await sb.from("receiving_deliveries").delete().eq("id", d.id);
+            if (uErr) { toast(friendlyError(uErr), "error"); undo.disabled = false; return; }
+            refresh("Delivery undone");
+          });
+        }
+      });
     }
 
     updateProgress();
   }
 
-  // Printable Goods Received Report (for Odoo entry)
-  function printReceivingReport(r, lines) {
+  // Printable Goods Received Report (for Odoo entry).
+  // With opts.delivery it covers that one arrival of goods — what came, and
+  // what is still to come after it; without, the receiving as a whole.
+  function printReceivingReport(r, lines, opts = {}) {
     const company = cfg.COMPANY_NAME || "Company";
     const today = new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "long", year: "numeric" });
-    const rowsHtml = lines
-      .map(
-        (l, i) => `<tr><td>${i + 1}</td><td>${esc(l.item_name)}</td>
-          <td class="r">${esc(l.qty)}</td><td>${esc(l.unit || "—")}</td>
-          <td>${l.checked ? "✔ received" : "✕ missing"}</td></tr>`
-      )
-      .join("");
+    const d = opts.delivery || null;
+    const unit = (l) => esc(l.unit || "—");
 
-    const doc = `<!doctype html><html><head><meta charset="utf-8"><title>Goods Received — ${esc(r.ref_number || "")}</title>
+    let tables, note, checkedBy, when, standing;
+    if (d) {
+      // totals as they stood once this delivery was in
+      const upTo = (opts.deliveries || [d]).filter((x) => x.n <= d.n);
+      const sum = (list, id) =>
+        list.reduce((t, x) => t + x.lines.filter((y) => y.line_id === id).reduce((u, y) => u + Number(y.qty), 0), 0);
+      const here = lines.filter((l) => sum([d], l.id) > 0);
+      const toCome = lines.filter((l) => round2(Number(l.qty) - sum(upTo, l.id)) > 0);
+      tables = `
+        <table>
+          <thead><tr><th>#</th><th>Item</th><th class="r">Ordered</th><th class="r">This delivery</th><th class="r">Received so far</th><th>Unit</th></tr></thead>
+          <tbody>${here
+            .map(
+              (l, i) => `<tr><td>${i + 1}</td><td>${esc(l.item_name)}</td>
+                <td class="r">${esc(fmtQty(l.qty))}</td><td class="r"><b>${esc(fmtQty(sum([d], l.id)))}</b></td>
+                <td class="r">${esc(fmtQty(sum(upTo, l.id)))}</td><td>${unit(l)}</td></tr>`
+            )
+            .join("")}</tbody>
+        </table>` +
+        (toCome.length
+          ? `<h4>Still to come after this delivery</h4>
+        <table>
+          <thead><tr><th>#</th><th>Item</th><th class="r">Ordered</th><th class="r">Received so far</th><th class="r">Still to come</th><th>Unit</th></tr></thead>
+          <tbody>${toCome
+            .map(
+              (l, i) => `<tr><td>${i + 1}</td><td>${esc(l.item_name)}</td>
+                <td class="r">${esc(fmtQty(l.qty))}</td><td class="r">${esc(fmtQty(sum(upTo, l.id)))}</td>
+                <td class="r"><b>${esc(fmtQty(Number(l.qty) - sum(upTo, l.id)))}</b></td><td>${unit(l)}</td></tr>`
+            )
+            .join("")}</tbody>
+        </table>`
+          : "");
+      note = toCome.length
+        ? "The quantities under “This delivery” were physically checked at the receiving site. Use this report for Odoo entry — the items listed as still to come have not arrived."
+        : "The quantities under “This delivery” were physically checked at the receiving site. Use this report for Odoo entry. Nothing is still to come.";
+      checkedBy = userName(d.received_by);
+      when = `Delivery ${d.n} received: <b>${esc(fmtDate(d.received_at))}</b>`;
+      standing = toCome.length ? "Partly received" : "Received in full";
+    } else {
+      const result = (l) => {
+        const had = recvGot(r, l);
+        const rest = recvLeft(r, l);
+        const extra = round2(had - Number(l.qty));
+        if (rest <= 0) return extra > 0 ? `✔ received — ${esc(fmtQty(extra))} more than ordered` : "✔ received";
+        // still open: the rest may yet arrive; closed: it will not
+        if (r.status === "partial") return had > 0 ? `${esc(fmtQty(rest))} still to come` : "not arrived yet";
+        return had > 0 ? `${esc(fmtQty(rest))} not received` : "✕ not received";
+      };
+      const missing = lines.some((l) => recvLeft(r, l) > 0);
+      tables = `
+        <table>
+          <thead><tr><th>#</th><th>Item</th><th class="r">Ordered</th><th class="r">Received</th><th>Unit</th><th>Check result</th></tr></thead>
+          <tbody>${lines
+            .map(
+              (l, i) => `<tr><td>${i + 1}</td><td>${esc(l.item_name)}</td>
+                <td class="r">${esc(fmtQty(l.qty))}</td><td class="r"><b>${esc(fmtQty(recvGot(r, l)))}</b></td>
+                <td>${unit(l)}</td><td>${result(l)}</td></tr>`
+            )
+            .join("")}</tbody>
+        </table>`;
+      note = !missing
+        ? "All listed items were physically checked at the receiving site. Use this report for Odoo entry."
+        : r.status === "partial"
+          ? "The quantities under “Received” were physically checked at the receiving site. The receiving is still open: the rest has not arrived yet."
+          : "The quantities under “Received” were physically checked at the receiving site. The receiving was closed with the remaining items not received.";
+      checkedBy = userName(r.confirmed_by || r.assigned_to);
+      when = r.status === "confirmed"
+        ? `${r.closed_short ? "Closed" : "Confirmed"}: <b>${esc(fmtDate(r.confirmed_at))}</b>`
+        : `As of: <b>${esc(today)}</b>`;
+      standing = r.status === "partial" ? "Partly received" : missing ? "Closed with items missing" : "Received in full";
+    }
+
+    const doc = `<!doctype html><html><head><meta charset="utf-8"><title>Goods Received — ${esc(r.ref_number || "")}${d ? ` — delivery ${d.n}` : ""}</title>
       <style>
         :root { color-scheme: light; }
         * { box-sizing: border-box; }
@@ -2774,6 +3133,7 @@
         th, td { text-align:left; padding:9px 10px; border-bottom:1px solid #e2e8e4; }
         th { background:#f4f7f5; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:#5f6f68; }
         td.r, th.r { text-align:right; }
+        h4 { font-size:13px; margin:26px 0 8px; color:#35443c; }
         .note { margin-top:20px; font-size:12.5px; color:#35443c; }
         .sign { display:flex; gap:60px; margin-top:48px; font-size:12px; color:#5f6f68; }
         .sign .box { flex:1; }
@@ -2784,24 +3144,22 @@
       </style></head><body>
       <div class="toolbar"><button class="btn" onclick="window.print()">🖨️ Print / Save as PDF</button></div>
       <div class="head">
-        <div><div class="company">${esc(company)}</div><div class="doc-title">Goods Received Report</div></div>
+        <div><div class="company">${esc(company)}</div><div class="doc-title">Goods Received Report${d ? ` — Delivery ${d.n}` : ""}</div></div>
         <div class="meta">Printed: ${esc(today)}<br>Ref: ${esc(r.ref_number || "—")}</div>
       </div>
       <div class="info">
         <div>Supplier: <b>${esc(r.supplier || "—")}</b></div>
         <div>Receiving site: <b>${esc(r.location)}</b></div>
         <div>Created by: <b>${esc(userName(r.created_by))}</b></div>
-        <div>Checked by: <b>${esc(userName(r.confirmed_by || r.assigned_to))}</b></div>
-        <div>Confirmed: <b>${esc(fmtDate(r.confirmed_at))}</b></div>
+        <div>Checked by: <b>${esc(checkedBy)}</b></div>
+        <div>${when}</div>
+        <div>Status: <b>${esc(standing)}</b></div>
         ${r.notes ? `<div>Notes: <b>${esc(r.notes)}</b></div>` : ""}
       </div>
-      <table>
-        <thead><tr><th>#</th><th>Item</th><th class="r">Qty</th><th>Unit</th><th>Check result</th></tr></thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
-      <div class="note">All listed items were physically checked at the receiving site. Use this report for Odoo entry.</div>
+      ${tables}
+      <div class="note">${esc(note)}</div>
       <div class="sign">
-        <div class="box"><div class="line">Checked by — ${esc(userName(r.confirmed_by || r.assigned_to))}</div></div>
+        <div class="box"><div class="line">Checked by — ${esc(checkedBy)}</div></div>
         <div class="box"><div class="line">Approved by</div></div>
       </div>
       <script>window.addEventListener('load',function(){setTimeout(function(){window.print();},250);});<\/script>
@@ -5098,7 +5456,7 @@
       </div>`;
 
     const filterSets = {
-      receiving: [["pending", "To check"], ["confirmed", "Confirmed"], ["all", "All"]],
+      receiving: [["pending", "To check"], ["partial", "Partly received"], ["confirmed", "Confirmed"], ["all", "All"]],
       movement: [["pending", "Pending"], ["preparing", "Preparing"], ["completed", "Completed"], ["all", "All"]],
     };
     const validKeys = filterSets[mod].map((x) => x[0]);
@@ -5125,9 +5483,9 @@
               <td>${esc(r.supplier || "—")}</td>
               <td>${esc(r.location)}</td>
               <td>${esc(userName(r.assigned_to))}</td>
-              <td><span class="badge ${r.status}">${r.status === "pending" ? "to check" : r.status}</span></td>
+              <td>${recvBadge(r)}</td>
               <td>${fmtDate(r.confirmed_at || r.created_at)}</td>
-              <td>${r.status === "confirmed" ? `<button class="btn btn-ghost btn-sm row-print" data-id="${r.id}">🖨️</button>` : ""}</td>
+              <td>${r.status !== "pending" ? `<button class="btn btn-ghost btn-sm row-print" data-id="${r.id}">🖨️</button>` : ""}</td>
             </tr>`
           )
           .join("")}</tbody></table></div>`;

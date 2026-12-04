@@ -322,6 +322,24 @@ details.batch-sec .card { margin: 8px 0 14px; }
 .check-line.done { background: var(--green-050); border-color: #bfe2cd; }
 .check-line.done .cl-name { text-decoration: line-through; color: var(--green-700); }
 .check-progress { font-size: 13px; font-weight: 700; color: var(--muted); margin: 10px 0 4px; }
+/* a line that can be received in part: tick + name on the left, count on the right */
+.check-line .cl-main { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; cursor: pointer; font-size: inherit; color: inherit; }
+.check-line .cl-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.check-line .cl-sub { font-size: 12px; font-weight: 500; color: var(--muted); }
+.check-line .cl-mark { width: 20px; flex: none; text-align: center; font-weight: 700; color: var(--muted); }
+.check-line .cl-count { width: 68px; padding: 6px 8px; text-align: right; border-radius: 8px; margin-right: 4px; }
+.check-line.got { background: #f4f7f5; }
+.check-line.got .cl-name { color: var(--muted); }
+.check-line.done .cl-mark { color: var(--green-700); }
+.check-line.short { background: var(--amber-bg); border-color: #ecd29c; }
+.check-line.short .cl-name { text-decoration: none; color: inherit; }
+.deliv-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; font-size: 13.5px; }
+.deliv-row .dv-act { display: flex; gap: 6px; }
+@media (max-width: 720px) {
+  .check-line { padding: 10px; gap: 8px; }
+  .check-line .cl-main { gap: 8px; }
+  .check-line .cl-count { width: 54px; padding: 6px; margin-right: 2px; }
+}
 
 @media (max-width: 720px) { .ln3-head { display: none; } .ln3-row { grid-template-columns: 1fr 70px 70px 34px; } }
 
@@ -482,7 +500,8 @@ tbody tr:hover { background: #fafcfb; cursor: pointer; }
 .badge.rejected { background: var(--red-bg); color: var(--red); }
 .badge.cancelled { background: #eef0ef; color: #5f6f68; text-decoration: line-through; }
 .badge.confirmed, .badge.completed { background: var(--green-badge-bg); color: var(--green-badge); }
-.badge.preparing { background: #e7eefc; color: #274690; }
+.badge.preparing, .badge.partial { background: #e7eefc; color: #274690; }
+.badge.short { background: #eef0ef; color: #5f6f68; }
 
 .empty { text-align: center; color: var(--muted); padding: 48px 20px; }
 .empty .big { font-size: 40px; }
