@@ -292,6 +292,18 @@ details.batch-sec .card { margin: 8px 0 14px; }
 .alloc-head span:not(:first-child), .alloc-row .amount { text-align: right; }
 .alloc-row { padding: 7px 0; border-top: 1px solid var(--line); font-size: 13.5px; }
 .alloc-row input { text-align: right; font-weight: 600; }
+/* supplier credit notes: the offer in the payment form, the line on a payee, the list */
+.credit-box { background: #fffaf0; border-color: #ecd29c; }
+.dest-credit { display: inline-block; margin-top: 6px; padding: 4px 9px; border-radius: 8px; background: var(--amber-bg); color: #6b4a0f; font-size: 12.5px; }
+.cn-item { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-top: 8px; }
+.cn-item.done { background: #fafcfb; color: var(--muted); }
+.cn-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; font-size: 14px; }
+.cn-left { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cn-act { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.cn-uses-row { margin-top: 8px; padding: 4px 10px; background: #fbfdfc; border-radius: 8px; }
+.cn-use { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 0; font-size: 13px; border-top: 1px dashed var(--line); }
+.cn-use:first-child { border-top: 0; }
+.empty #dis-credits { margin-top: 12px; }
 @media (max-width: 720px) {
   .alloc-head { display: none; }
   .alloc-row { grid-template-columns: 1fr 100px; }

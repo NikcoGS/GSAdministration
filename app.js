@@ -6119,6 +6119,92 @@
     batch_id: batchId, trip_id: type === "trip" ? id : null, petty_id: type === "petty" ? id : null, amount,
   });
 
+  // ---- supplier credit notes ------------------------------------------------
+  // A credit note is money a supplier owes us (goods returned, a price
+  // corrected). It is used by paying that supplier less: the invoice is still
+  // settled in full, part by transfer (payment_allocations) and part by the
+  // note (credit_allocations) — the database adds the two up.
+  // Needs setup-credit-notes.sql; until that has been run there simply are no
+  // credit notes and everything pays as it always did.
+  const creditLeft = (n) => Math.max(0, round2(Number(n.amount) - Number(n.used_amount || 0)));
+  const creditName = (n) => (n && n.ref_number ? `Credit note ${n.ref_number}` : "Credit note");
+  // Open notes with something left, oldest first; with all = true, every note.
+  // null = the tables are not installed.
+  async function loadCredits(all = false) {
+    try {
+      let q = sb.from("credit_notes").select("*").order("note_date", { ascending: true });
+      if (!all) q = q.is("closed_at", null);
+      const { data, error } = await q;
+      state.creditOff = !!error;
+      if (error) return null;
+      return all ? data || [] : (data || []).filter((n) => creditLeft(n) > 0);
+    } catch (_e) { return null; }
+  }
+  // May this note be used on this item? An invoice of the same supplier, in
+  // the note's currency.
+  const creditFits = (n, it) =>
+    it.type === "payment" &&
+    (it.r.currency || "IDR") === (n.currency || "IDR") &&
+    sameSupplier(it.r.payee_name, n.payee_name);
+  // Spread credit over what is being paid. allocs: [{ it, amount }] in form
+  // order; uses: [{ note, amount }]. Each note goes to the first lines it fits
+  // until it is used up, and a line never takes more credit than is being
+  // settled on it. Returns the rows to save, the credit landing on each line,
+  // and how much of each note found a place.
+  function spreadCredit(allocs, uses) {
+    const on = allocs.map(() => 0);
+    const rows = [];
+    const placed = new Map();
+    uses.forEach((u) => {
+      let left = Math.min(round2(u.amount), creditLeft(u.note));
+      let put = 0;
+      allocs.forEach((a, i) => {
+        if (left <= 0 || !creditFits(u.note, a.it)) return;
+        const room = round2(a.amount - on[i]);
+        if (room <= 0) return;
+        const take = Math.min(room, left);
+        on[i] = round2(on[i] + take);
+        left = round2(left - take);
+        put = round2(put + take);
+        rows.push({ credit_note_id: u.note.id, payment_request_id: a.it.r.id, amount: take });
+      });
+      placed.set(u.note.id, put);
+    });
+    return { rows, on, placed };
+  }
+  // What would come off a set of items if every open note were used as far as
+  // it goes: the notes with their share, and the total off per currency.
+  // taken ({ note id: amount }) is what earlier plans on the same page have
+  // already claimed of each note — it is added to, so that a supplier paid
+  // into two accounts is not promised the same credit twice.
+  function creditPlan(items, notes, taken = null) {
+    const allocs = items.map((it) => ({ it, amount: remainingOf(it.type, it.r) }));
+    const uses = (notes || [])
+      .filter((n) => items.some((it) => creditFits(n, it)))
+      .map((n) => ({ note: n, amount: Math.max(0, round2(creditLeft(n) - ((taken && taken[n.id]) || 0))) }))
+      .filter((u) => u.amount > 0);
+    const { placed } = spreadCredit(allocs, uses);
+    const list = uses.map((u) => ({ note: u.note, use: placed.get(u.note.id) || 0 })).filter((x) => x.use > 0);
+    if (taken) list.forEach((x) => (taken[x.note.id] = round2((taken[x.note.id] || 0) + x.use)));
+    const off = {};
+    list.forEach((x) => {
+      const c = x.note.currency || "IDR";
+      off[c] = round2((off[c] || 0) + x.use);
+    });
+    return { list, off };
+  }
+  // "IDR 8,000,000 − credit note IDR 1,200,000 = transfer IDR 6,800,000"
+  // totals: { currency: amount } before credit. "" when no credit applies.
+  function creditNetText(totals, plan) {
+    if (!plan || !plan.list.length) return "";
+    const nets = Object.entries(totals).map(([c, v]) => [c, round2(v - (plan.off[c] || 0))]);
+    const net = nets.map(([c, v]) => money(v, c)).join(" + ");
+    const off = Object.entries(plan.off).map(([c, v]) => money(v, c)).join(" + ");
+    const names = plan.list.map((x) => x.note.ref_number).filter(Boolean).join(", ");
+    // covered: the notes pay for all of it, nothing leaves the bank
+    return { net, off, names, covered: nets.every(([, v]) => v <= 0) };
+  }
+
   // The account an item is finally paid into: the supplier's for a payment
   // request, the requester's own rekening for a reimbursement. Items with the
   // same key go to one payee; different keys are different payees.
@@ -6391,8 +6477,23 @@
         : sb.from("payment_allocations").select("amount,created_at,batch_id").eq("payment_request_id", r.id)
       ).order("created_at");
       if (isClaim && !allocErr) claimAllocs = allocs || [];
-      if (allocs && allocs.length) {
-        const bIds = [...new Set(allocs.map((a) => a.batch_id).filter(Boolean))];
+      // credit notes used on this invoice settle it just as a transfer does
+      let credits = [];
+      if (!isClaim && !state.creditOff) {
+        const { data: cr, error: crErr } = await sb
+          .from("credit_allocations").select("amount,applied_date,created_at,credit_note_id")
+          .eq("payment_request_id", r.id).order("created_at");
+        if (crErr) state.creditOff = true;
+        credits = cr || [];
+        if (credits.length) {
+          const { data: ns } = await sb
+            .from("credit_notes").select("id,ref_number").in("id", [...new Set(credits.map((c) => c.credit_note_id))]);
+          credits.forEach((c) => (c.note = (ns || []).find((n) => n.id === c.credit_note_id) || null));
+        }
+      }
+      const cash = allocs || [];
+      if (cash.length || credits.length) {
+        const bIds = [...new Set(cash.map((a) => a.batch_id).filter(Boolean))];
         const bMap = {};
         if (bIds.length) {
           const { data: bts } = await sb.from("disbursement_batches").select("*").in("id", bIds);
@@ -6417,7 +6518,15 @@
         );
         const anySlip = Object.keys(slipUrl).length > 0;
         slipsInHistory = anySlip;
-        const rowsHtml = allocs
+        const byCredit = credits.reduce((t, c) => t + Number(c.amount), 0);
+        const creditRows = credits
+          .map(
+            (c, i) => `<tr><td>${cash.length + i + 1}</td><td>${esc(fmtDate(c.applied_date || c.created_at))}</td>
+              <td>🧾 ${esc(creditName(c.note))}</td>
+              <td class="amount">${money(c.amount, r.currency)}</td>${anySlip ? "<td>—</td>" : ""}${fixable ? "<td></td>" : ""}</tr>`
+          )
+          .join("");
+        const rowsHtml = cash
           .map((a, i) => {
             const b = bMap[a.batch_id] || {};
             return `<tr><td>${i + 1}</td><td>${esc(fmtDate(b.paid_date || a.created_at))}</td>
@@ -6445,13 +6554,15 @@
           "beforebegin",
           `<div style="margin-top:14px">
              <div class="check-progress">Payment history — ${money(paid, r.currency)} paid${
+               byCredit > 0 ? `, ${money(byCredit, r.currency)} of it by credit note` : ""
+             }${
                left > 0 ? `, <b style="color:var(--amber)">${money(left, r.currency)} outstanding</b>` : " (settled in full)"
              }</div>
              <div class="table-wrap"><table>
                <thead><tr><th>#</th><th>Date</th><th>Reference</th><th>Amount</th>${anySlip ? "<th>Slip</th>" : ""}${
                  fixable ? "<th></th>" : ""
                }</tr></thead>
-               <tbody>${rowsHtml}</tbody></table></div>
+               <tbody>${rowsHtml}${creditRows}</tbody></table></div>
            </div>`
         );
         $$("[data-batch]", card).forEach((b) =>
@@ -6693,6 +6804,7 @@
           }</p>
           <p class="hint hidden" id="claim-lock-note" style="margin:6px 2px 0;color:var(--amber)">Trip and petty cash claims can only be paid in full until the database update is run (setup-claim-part-payments.sql).</p>
         </div>
+        <div id="credit-slot"></div>
         <div class="form-grid" style="margin-top:16px">
           <label>Payment date
             <input name="paid_date" type="date" value="${today}" required />
@@ -6748,13 +6860,60 @@
     // keep "amount transferred" in step with what is being applied per invoice
     const amountInput = card.querySelector("input[name=amount]");
     const syncAllocTotal = () => {
+      // credit notes: each takes what the lines being paid now have room for,
+      // up to what was asked of it (data-want — what was typed, or all of it)
+      const creditInputs = $$(".credit-amt", card);
+      let credit = 0;
+      if (creditInputs.length) {
+        const amts = $$(".alloc-amt", card);
+        const allocs = items.map((it, i) => ({ it, amount: amts[i] ? Number(amts[i].value) || 0 : 0 }));
+        const uses = creditInputs
+          .map((i) => ({ note: (card._credits || []).find((n) => n.id === i.dataset.id), amount: round2(i.dataset.want) }))
+          .filter((u) => u.note);
+        const { placed } = spreadCredit(allocs, uses);
+        creditInputs.forEach((i) => {
+          const p = placed.get(i.dataset.id) || 0;
+          if (round2(i.value) !== p) i.value = p;
+          credit += p;
+        });
+      }
       // lines in different currencies do not add up to one figure
       if (!singleCur) return;
       let sum = 0;
       $$(".alloc-amt", card).forEach((i) => (sum += Number(i.value) || 0));
-      amountInput.value = Math.round(sum * 100) / 100;
+      // what leaves the bank is what is settled less what the notes cover
+      amountInput.value = Math.round((sum - credit) * 100) / 100;
     };
     $$(".alloc-amt", card).forEach((i) => i.addEventListener("input", syncAllocTotal));
+    // Credit notes this supplier has open are offered here, used as far as
+    // they go by default. Read fresh each time the form opens.
+    loadCredits().then((notes) => {
+      if (!notes || !card.isConnected) return;
+      const fits = notes.filter((n) => items.some((it) => creditFits(n, it)));
+      if (!fits.length) return;
+      card._credits = fits;
+      const want = {};
+      creditPlan(items, fits).list.forEach((x) => (want[x.note.id] = x.use));
+      card.querySelector("#credit-slot").innerHTML = `
+        <div class="alloc-box credit-box">
+          <div class="alloc-head"><span>Credit note</span><span>Available</span><span>Use now</span></div>
+          ${fits
+            .map((n) => {
+              const about = [n.note_date ? fmtDate(n.note_date) : "", n.reason || ""].filter(Boolean).join(" · ");
+              return `<div class="alloc-row">
+                  <span>🧾 ${esc(creditName(n))} · ${esc(n.payee_name)}${about ? `<div class="paytiny">${esc(about)}</div>` : ""}</span>
+                  <span class="amount">${money(creditLeft(n), n.currency)}</span>
+                  <input type="number" class="credit-amt" data-id="${n.id}" data-want="${want[n.id] || 0}" step="0.01" min="0" max="${creditLeft(n)}" value="${want[n.id] || 0}" />
+                </div>`;
+            })
+            .join("")}
+          <p class="hint" style="margin:6px 2px 0">A credit note comes off what you transfer. The invoices above are still settled for the amounts shown — part by transfer, part by the note. Set “Use now” to 0 to keep a note for later.</p>
+        </div>`;
+      $$(".credit-amt", card).forEach((i) =>
+        i.addEventListener("input", () => { i.dataset.want = i.value; syncAllocTotal(); })
+      );
+      syncAllocTotal();
+    });
     // Without the claims table a claim cannot hold a balance: fix those lines
     // at the full amount, so nothing is typed that the save would ignore.
     if (items.some((it) => isClaimType(it.type)))
@@ -7054,28 +7213,7 @@
     try {
       // settled before anything is written: can a claim keep a balance yet?
       const claimPartPay = items.some((it) => isClaimType(it.type)) ? await claimPartPayReady() : false;
-      const proofPaths = await uploadAll("payment-proofs", files);
-
-      const { data: batch, error: bErr } = await sb
-        .from("disbursement_batches")
-        .insert({
-          created_by: state.user.id,
-          paid_date: paidDate,
-          amount,
-          currency,
-          bank_ref: bankRef || null,
-          fees: feesVal || null,
-          note: note || null,
-          proof_path: proofPaths[0] || null,
-          proof_paths: proofPaths.length ? proofPaths : null,
-          verification: card._verification || null,
-        })
-        .select()
-        .single();
-      if (bErr) throw bErr;
-
-      // Record how much of this transfer went to each invoice. The database
-      // trigger adds it up and marks an invoice paid only when fully covered.
+      // How much is being settled on each item now.
       const allocInputs = $$(".alloc-amt", card);
       const allocations = items
         .map((it, i) => ({
@@ -7089,10 +7227,95 @@
         .filter((a) => a.amount > 0 || remainingOf(a.it.type, a.it.r) === 0);
       if (!allocations.length) throw new Error("Enter how much is being paid against at least one item.");
 
+      // Credit notes used in this payment, spread over that supplier's lines.
+      // What a line gets from a note is not transferred; the rest of it is.
+      const uses = $$(".credit-amt", card)
+        .map((i) => ({ note: (card._credits || []).find((n) => n.id === i.dataset.id), amount: round2(i.value) }))
+        .filter((u) => u.note && u.amount > 0);
+      const spread = spreadCredit(allocations, uses);
+      for (const u of uses) {
+        if (Math.abs((spread.placed.get(u.note.id) || 0) - u.amount) > 0.01) {
+          throw new Error(`${creditName(u.note)} cannot be used for ${money(u.amount, u.note.currency)} here — that is more than is being paid to that supplier now, or more than the note has left.`);
+        }
+      }
+      if (uses.length) {
+        // someone else may have used a note since this form was opened
+        const { data: fresh, error: fErr } = await sb
+          .from("credit_notes").select("id,amount,used_amount,closed_at").in("id", uses.map((u) => u.note.id));
+        if (fErr) throw fErr;
+        for (const u of uses) {
+          const now = (fresh || []).find((n) => n.id === u.note.id);
+          if (!now || now.closed_at || creditLeft(now) < u.amount - 0.01) {
+            throw new Error(`${creditName(u.note)} no longer has ${money(u.amount, u.note.currency)} left — close this form and open it again.`);
+          }
+        }
+      }
+      allocations.forEach((al, i) => {
+        al.credit = spread.on[i];
+        al.cash = round2(al.amount - spread.on[i]);
+      });
+
       const payments = allocations.filter((a) => a.it.type === "payment");
-      if (payments.length) {
+      const claims = allocations.filter((a) => a.it.type !== "payment");
+      // What is written against the transfer is the cash part of each invoice.
+      // A zero row still closes a zero-value invoice that no note covers.
+      const cashRows = payments.filter((a) => a.cash > 0 || (a.credit === 0 && remainingOf(a.it.type, a.it.r) === 0));
+      // nothing left the bank at all: the credit notes covered everything
+      const creditOnly = spread.rows.length > 0 && !cashRows.length && !claims.length && !(amount > 0);
+
+      // the slip goes up first: it is the step most likely to fail (a weak
+      // connection), and failing here nothing has been written
+      const proofPaths = creditOnly ? [] : await uploadAll("payment-proofs", files);
+
+      // Credit notes next. It is the one step the database itself may refuse
+      // (a note used up a moment ago), and refused here there is no transfer
+      // record left behind with nothing against it.
+      let creditIds = [];
+      if (spread.rows.length) {
+        const { data: made, error: crErr } = await sb
+          .from("credit_allocations")
+          .insert(spread.rows.map((x) => ({ ...x, applied_date: paidDate, applied_by: state.user.id })))
+          .select("id");
+        if (crErr) throw crErr;
+        creditIds = (made || []).map((x) => x.id);
+        card._creditApplied = true;
+      }
+
+      let batch = null;
+      if (!creditOnly) {
+        const { data: made, error: bErr } = await sb
+          .from("disbursement_batches")
+          .insert({
+            created_by: state.user.id,
+            paid_date: paidDate,
+            amount,
+            currency,
+            bank_ref: bankRef || null,
+            fees: feesVal || null,
+            note: note || null,
+            proof_path: proofPaths[0] || null,
+            proof_paths: proofPaths.length ? proofPaths : null,
+            verification: card._verification || null,
+          })
+          .select()
+          .single();
+        if (bErr) throw bErr;
+        batch = made;
+      }
+      const batchId = batch ? batch.id : null;
+      // tie the credit to the transfer it came off, so that correcting the
+      // transfer's date later moves the credit with it. Its own date is
+      // already right, so a failure here is not worth stopping for.
+      if (batch && creditIds.length) {
+        await sb.from("credit_allocations").update({ batch_id: batch.id }).in("id", creditIds);
+      }
+
+      // Record how much of this transfer went to each invoice. The database
+      // adds transfers and credit notes up and marks an invoice paid only
+      // when the two together cover it.
+      if (cashRows.length) {
         const { error: aErr } = await sb.from("payment_allocations").insert(
-          payments.map((a) => ({ batch_id: batch.id, payment_request_id: a.it.r.id, amount: a.amount }))
+          cashRows.map((a) => ({ batch_id: batchId, payment_request_id: a.it.r.id, amount: a.cash }))
         );
         if (aErr) throw aErr;
       }
@@ -7101,27 +7324,27 @@
       // transfer went to each one. The database marks a claim paid only when
       // it is fully covered, so a part-paid claim stays in Disburse with its
       // balance. Before the claims table exists they are stamped paid in full.
-      const claims = allocations.filter((a) => a.it.type !== "payment");
       if (claims.length && claimPartPay) {
         const { error: cErr } = await sb.from("claim_allocations").insert(
-          claims.map((a) => claimAllocRow(batch.id, a.it.type, a.it.r.id, a.amount))
+          claims.map((a) => claimAllocRow(batchId, a.it.type, a.it.r.id, a.amount))
         );
         if (cErr) throw cErr;
       }
       const stamp = claimPartPay
-        ? { paid_by: state.user.id, batch_id: batch.id }
-        : { paid_at: new Date(paidDate + "T12:00:00").toISOString(), paid_by: state.user.id, batch_id: batch.id };
+        ? { paid_by: state.user.id, batch_id: batchId }
+        : { paid_at: new Date(paidDate + "T12:00:00").toISOString(), paid_by: state.user.id, batch_id: batchId };
       const byType = {};
       claims.forEach((a) => (byType[a.it.type] = byType[a.it.type] || []).push(a.it.r.id));
       for (const [type, ids] of Object.entries(byType)) {
         const { error: uErr } = await sb.from(TYPES[type].table).update(stamp).in("id", ids);
         if (uErr) throw uErr;
       }
-      // keep paid_by / batch_id on the invoices for reporting
+      // keep paid_by / batch_id on the invoices for reporting. Settled by a
+      // credit note alone there is no transfer to point at.
       if (payments.length) {
         const { error: mErr } = await sb
           .from("payment_requests")
-          .update({ paid_by: state.user.id, batch_id: batch.id })
+          .update(batch ? { paid_by: state.user.id, batch_id: batch.id } : { paid_by: state.user.id })
           .in("id", payments.map((a) => a.it.r.id));
         if (mErr) throw mErr;
       }
@@ -7134,12 +7357,17 @@
         // payment have taken theirs
         const idrSide = allocations
           .filter((a) => (TYPES[a.it.type].currency(a.it.r) || "IDR") === "IDR")
-          .reduce((s, a) => s + a.amount, 0);
+          .reduce((s, a) => s + a.cash, 0);
         const idrPaid = (idrPaidInput ? Number(idrPaidInput.value) : 0) || (currency === "IDR" ? Math.max(0, amount - idrSide) : 0);
         const foreign = items.filter((it) => it.type === "payment" && (it.r.currency || "IDR") !== "IDR");
         const foreignCurs = [...new Set(foreign.map((it) => it.r.currency))];
         if (idrPaid > 0 && foreign.length && foreignCurs.length === 1) {
-          const fTotal = foreign.reduce((s, it) => s + Number(it.r.amount || 0), 0);
+          // a credit note covers part of an invoice without any rupiah leaving,
+          // so the rate is the rupiah paid over what was actually paid for
+          const fCredit = allocations
+            .filter((a) => a.it.type === "payment" && (a.it.r.currency || "IDR") !== "IDR")
+            .reduce((s, a) => s + a.credit, 0);
+          const fTotal = foreign.reduce((s, it) => s + Number(it.r.amount || 0), 0) - fCredit;
           if (fTotal > 0) {
             const rate = idrPaid / fTotal;
             for (const it of foreign) {
@@ -7154,7 +7382,7 @@
 
       // file the transfer proof(s) in Drive and refresh the sheet (best effort)
       const refs = items.map((it) => it.r.ref_number).filter(Boolean).join(", ");
-      files.forEach((file, i) => {
+      (batch ? files : []).forEach((file, i) => {
         const ext = file.name.includes(".") ? file.name.slice(file.name.lastIndexOf(".")) : "";
         const nth = i ? ` ${i + 1}` : "";
         syncFileToDrive(file, `${paidDate} - payment proof${nth}${refs ? " - " + safeName(refs) : ""}${bankRef ? " - " + safeName(bankRef) : ""}${ext}`);
@@ -7167,13 +7395,285 @@
       closeModal();
       toast(short
         ? `Payment saved — ${short} item${short === 1 ? "" : "s"} part-paid, the balance stays in Disburse`
+        : creditOnly ? "Settled with the credit note — nothing to transfer 🧾"
+        : spread.rows.length ? "Payment saved — credit note applied, marked paid 💸"
         : "Payment saved — marked paid 💸");
       route();
     } catch (err) {
       msg.textContent = friendlyError(err);
       msg.className = "msg error";
       saveBtn.disabled = false;
+      if (card._creditApplied) {
+        // the note is already on the invoice: these figures are out of date
+        msg.textContent += " — The credit note WAS applied, the transfer was not recorded. Close this form and open it again to pay what is left.";
+        saveBtn.disabled = true;
+        state.purchAll = null; state.expAll = null;
+        route(); // the page behind must show the new balance
+      }
     }
+  }
+
+  // ==========================================================================
+  //  CREDIT NOTES (Disburse) — record a supplier's credit note, see where it
+  //  was used, take a use back, close a note whose balance will not be used.
+  //  ctx: { suppliers, currencies } from the items now waiting in Disburse.
+  // ==========================================================================
+  async function openCreditNotes(ctx = {}) {
+    const mayEdit = canAny(["approval", "disburse"]);
+    const card = el(`
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
+          <div>
+            <h3 style="margin:0 0 4px">🧾 Supplier credit notes</h3>
+            <span class="hint">Money a supplier owes us. It comes off the next transfer to that supplier.</span>
+          </div>
+          <button class="btn btn-ghost btn-sm" data-close>✕</button>
+        </div>
+        <div id="cn-body" style="margin-top:14px"><div class="loading">Loading…</div></div>
+      </div>`);
+    openModal(card);
+    const body = card.querySelector("#cn-body");
+
+    const notes = await loadCredits(true);
+    if (!card.isConnected) return;
+    if (notes === null) {
+      body.innerHTML = '<p class="msg error" style="display:block">Credit notes need a database update that has not been run yet: setup-credit-notes.sql.</p>';
+      return;
+    }
+    // after any change: this list again, and the Disburse page behind it
+    const reload = (text) => {
+      if (text) toast(text);
+      state.purchAll = null; state.expAll = null;
+      route();
+      openCreditNotes(ctx);
+    };
+
+    const isOpen = (n) => !n.closed_at && creditLeft(n) > 0;
+    const open = notes.filter(isOpen);
+    const done = notes.filter((n) => !isOpen(n));
+    const names = [...new Set([...(ctx.suppliers || []), ...notes.map((n) => n.payee_name)].filter(Boolean))].sort();
+    const curs = [...new Set(["IDR", ...(ctx.currencies || []), ...SP_CURRENCIES])];
+    const today = new Date().toISOString().slice(0, 10);
+
+    const rowHtml = (n) => {
+      const files = Array.isArray(n.attachment_paths) ? n.attachment_paths : [];
+      const used = Number(n.used_amount || 0);
+      const left = creditLeft(n);
+      const about = [n.ref_number, n.note_date ? fmtDate(n.note_date) : "", n.reason].filter(Boolean).join(" · ");
+      const standing = n.closed_at
+        ? `closed${left > 0 ? ` with ${money(left, n.currency)} unused` : ""}${n.close_reason ? ` — ${esc(n.close_reason)}` : ""}`
+        : left > 0 ? "" : "used up";
+      return `<div class="cn-item${n.closed_at || left <= 0 ? " done" : ""}" data-id="${n.id}">
+        <div class="cn-top">
+          <div>
+            <b>${esc(n.payee_name)}</b>
+            ${about ? `<div class="paytiny">${esc(about)}</div>` : ""}
+            ${standing ? `<div class="paytiny">${standing}</div>` : ""}
+          </div>
+          <div class="cn-left">
+            <b>${money(n.closed_at ? 0 : left, n.currency)}</b> left
+            <div class="paytiny">of ${money(n.amount, n.currency)}${used > 0 ? ` · ${money(used, n.currency)} used` : ""}</div>
+          </div>
+        </div>
+        <div class="cn-act">
+          ${files.map((p, i) => `<a class="btn btn-ghost btn-sm cn-file" data-path="${esc(p)}" target="_blank" rel="noopener" title="${esc(fileLabel(p))}">📎 Document${files.length > 1 ? " " + (i + 1) : ""}</a>`).join("")}
+          ${used > 0 ? '<button class="btn btn-ghost btn-sm cn-uses" title="Which invoices it was used on">Used on…</button>' : ""}
+          ${mayEdit && !n.closed_at && left > 0 ? '<button class="btn btn-ghost btn-sm cn-close" title="The rest will not come off a payment (refunded in cash, expired)">Close</button>' : ""}
+          ${mayEdit && n.closed_at ? '<button class="btn btn-ghost btn-sm cn-reopen">↩︎ Reopen</button>' : ""}
+          ${mayEdit && used === 0 ? '<button class="btn btn-ghost btn-sm cn-del" title="Entered by mistake">🗑 Delete</button>' : ""}
+        </div>
+        <div class="cn-uses-row hidden"></div>
+      </div>`;
+    };
+    const table = (list) => `<div class="cn-list">${list.map(rowHtml).join("")}</div>`;
+
+    body.innerHTML = `
+      ${mayEdit
+        ? `<button class="btn btn-primary btn-sm" id="cn-new">➕ New credit note</button>
+           <form id="cn-form" class="hidden" style="margin-top:12px">
+             <div class="form-grid">
+               <label>Supplier
+                 <input name="payee_name" list="cn-suppliers" required placeholder="As written on their invoices" autocomplete="off" />
+                 <datalist id="cn-suppliers">${names.map((x) => `<option value="${esc(x)}"></option>`).join("")}</datalist>
+               </label>
+               <label>Credit note number
+                 <input name="ref_number" placeholder="e.g. CN-2026-0042" />
+               </label>
+               <label>Date
+                 <input name="note_date" type="date" value="${today}" />
+               </label>
+               <label>Amount
+                 <input name="amount" type="number" step="0.01" min="0" required />
+               </label>
+               <label>Currency
+                 <select name="currency">${curs.map((c) => `<option ${c === "IDR" ? "selected" : ""}>${c}</option>`).join("")}</select>
+               </label>
+               <label>What it is for <span class="hint">(optional)</span>
+                 <input name="reason" placeholder="e.g. 2 drivers returned" />
+               </label>
+               <div class="full">
+                 <label>The credit note document <span class="hint">(optional)</span></label>
+                 <label class="file-drop">
+                   <input type="file" name="attachment" multiple accept="image/*,.pdf" />
+                   <span id="cn-file-label">📎 Click to attach the credit note</span>
+                 </label>
+                 <div class="file-list" id="cn-file-list"></div>
+               </div>
+             </div>
+             <p class="hint" id="cn-match" style="margin:8px 0 0"></p>
+             <div class="modal-actions">
+               <button type="submit" class="btn btn-primary">💾 Save credit note</button>
+               <button type="button" class="btn btn-ghost" id="cn-cancel">Cancel</button>
+             </div>
+             <p id="cn-msg" class="msg"></p>
+           </form>`
+        : ""}
+      <div style="margin-top:16px">
+        ${open.length
+          ? table(open)
+          : '<p class="sub" style="margin:0">No credit note is waiting to be used.</p>'}
+      </div>
+      ${done.length
+        ? `<p class="sub" style="margin:14px 0 0"><a href="#" id="cn-show-done">Show the ${done.length} used up or closed</a></p>
+           <div id="cn-done" class="hidden" style="margin-top:8px">${table(done)}</div>`
+        : ""}`;
+
+    // attachments open from a signed link
+    $$(".cn-file", body).forEach(async (aEl) => {
+      const { data } = await sb.storage.from("invoices").createSignedUrl(aEl.dataset.path, 600);
+      if (data) aEl.href = data.signedUrl; else aEl.classList.add("hidden");
+    });
+
+    card.querySelector("#cn-show-done")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      card.querySelector("#cn-done").classList.toggle("hidden");
+    });
+
+    // ---- where a note was used, and taking a use back ----
+    $$(".cn-uses", body).forEach((b) =>
+      b.addEventListener("click", async () => {
+        const item = b.closest(".cn-item");
+        const id = item.dataset.id;
+        const n = notes.find((x) => x.id === id);
+        const cell = item.querySelector(".cn-uses-row");
+        if (!cell.classList.toggle("hidden")) {
+          cell.innerHTML = '<span class="hint">Loading…</span>';
+          const { data: used, error } = await sb
+            .from("credit_allocations").select("*").eq("credit_note_id", id).order("created_at");
+          if (error) { cell.innerHTML = errorBox(friendlyError(error)); return; }
+          const reqIds = [...new Set((used || []).map((u) => u.payment_request_id))];
+          const { data: reqs } = reqIds.length
+            ? await sb.from("payment_requests").select("id,title,ref_number,payee_name").in("id", reqIds)
+            : { data: [] };
+          cell.innerHTML = (used || [])
+            .map((u) => {
+              const q = (reqs || []).find((x) => x.id === u.payment_request_id) || {};
+              return `<div class="cn-use" data-use="${u.id}">
+                <span>${esc(fmtDate(u.applied_date || u.created_at))} · ${esc(q.ref_number || q.title || "invoice")}${
+                  q.ref_number && q.title ? ` <span class="paytiny">${esc(q.title)}</span>` : ""
+                }</span>
+                <span><b>${money(u.amount, n.currency)}</b>
+                  ${mayEdit ? '<button class="btn btn-ghost btn-sm cn-unuse" title="Applied by mistake — take it back">↩︎ Take back</button>' : ""}</span>
+              </div>`;
+            })
+            .join("") || '<span class="hint">Not used yet.</span>';
+          $$(".cn-unuse", cell).forEach((ub) =>
+            ub.addEventListener("click", async () => {
+              const u = used.find((x) => x.id === ub.closest(".cn-use").dataset.use);
+              if (!confirm(`Take ${money(u.amount, n.currency)} of this credit note back off the invoice?\n\nThe invoice goes back to Disburse with that amount still to pay, and the credit note gets it back.`)) return;
+              ub.disabled = true;
+              const { error: dErr } = await sb.from("credit_allocations").delete().eq("id", u.id);
+              if (dErr) { toast(friendlyError(dErr), "error"); ub.disabled = false; return; }
+              reload("Credit taken back — the invoice is in Disburse again");
+            })
+          );
+        }
+      })
+    );
+
+    if (!mayEdit) return;
+
+    const act = (sel, fn) =>
+      $$(sel, body).forEach((b) =>
+        b.addEventListener("click", () => fn(notes.find((x) => x.id === b.closest(".cn-item").dataset.id), b))
+      );
+    act(".cn-del", async (n, b) => {
+      if (!confirm(`Delete ${creditName(n)} of ${money(n.amount, n.currency)} from ${n.payee_name}?`)) return;
+      b.disabled = true;
+      const { error } = await sb.from("credit_notes").delete().eq("id", n.id);
+      if (error) { toast(friendlyError(error), "error"); b.disabled = false; return; }
+      reload("Credit note deleted");
+    });
+    act(".cn-close", async (n, b) => {
+      const why = prompt(`Close ${creditName(n)} with ${money(creditLeft(n), n.currency)} unused?\n\nUse this when the rest will not come off a payment (the supplier refunded it, or it expired). Reason:`, "");
+      if (why === null) return;
+      b.disabled = true;
+      const { error } = await sb.from("credit_notes").update({
+        closed_at: new Date().toISOString(), closed_by: state.user.id, close_reason: why.trim() || null,
+      }).eq("id", n.id);
+      if (error) { toast(friendlyError(error), "error"); b.disabled = false; return; }
+      reload("Credit note closed");
+    });
+    act(".cn-reopen", async (n, b) => {
+      b.disabled = true;
+      const { error } = await sb.from("credit_notes").update({ closed_at: null, closed_by: null, close_reason: null }).eq("id", n.id);
+      if (error) { toast(friendlyError(error), "error"); b.disabled = false; return; }
+      reload("Credit note reopened");
+    });
+
+    // ---- a new credit note ----
+    const form = card.querySelector("#cn-form");
+    const fmsg = card.querySelector("#cn-msg");
+    const fi = form.querySelector("input[name=attachment]");
+    wireMultiFile(fi, card.querySelector("#cn-file-label"), card.querySelector("#cn-file-list"), "📎 Click to attach the credit note");
+    card.querySelector("#cn-new").addEventListener("click", () => {
+      form.classList.remove("hidden");
+      card.querySelector("#cn-new").classList.add("hidden");
+      form.payee_name.focus();
+    });
+    card.querySelector("#cn-cancel").addEventListener("click", () => {
+      form.classList.add("hidden");
+      card.querySelector("#cn-new").classList.remove("hidden");
+    });
+    // the note is matched to invoices by supplier name: say what it will meet
+    const matchHint = () => {
+      const v = form.payee_name.value.trim();
+      const hit = v && (ctx.suppliers || []).filter((x) => sameSupplier(x, v));
+      card.querySelector("#cn-match").textContent = !v ? ""
+        : hit.length ? `Will be offered when paying: ${hit.join(", ")}.`
+        : "No approved invoice from this supplier is waiting in Disburse right now — the note is offered as soon as one is. The name must match the one on their invoices.";
+    };
+    form.payee_name.addEventListener("input", matchHint);
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const amount = round2(form.amount.value);
+      if (!form.payee_name.value.trim()) { fmsg.textContent = "Enter the supplier."; fmsg.className = "msg error"; return; }
+      if (!(amount > 0)) { fmsg.textContent = "Enter the amount of the credit note."; fmsg.className = "msg error"; return; }
+      const files = pickedFiles(fi);
+      const big = oversized(files);
+      if (big) { fmsg.textContent = `"${big.name}" is over 10 MB.`; fmsg.className = "msg error"; return; }
+      const btn = form.querySelector("button[type=submit]");
+      btn.disabled = true; fmsg.className = "msg"; fmsg.textContent = "Saving…";
+      try {
+        const paths = await uploadAll("invoices", files, "cn");
+        const { error } = await sb.from("credit_notes").insert({
+          created_by: state.user.id,
+          payee_name: form.payee_name.value.trim(),
+          ref_number: form.ref_number.value.trim() || null,
+          note_date: form.note_date.value || null,
+          amount,
+          currency: form.currency.value,
+          reason: form.reason.value.trim() || null,
+          attachment_paths: paths.length ? paths : null,
+        });
+        if (error) throw error;
+        reload("Credit note saved 🧾");
+      } catch (err) {
+        fmsg.textContent = friendlyError(err); fmsg.className = "msg error";
+        btn.disabled = false;
+      }
+    });
   }
 
   // ==========================================================================
@@ -7311,10 +7811,25 @@
       ...(petty.data || []).map((r) => ({ type: "petty", r })),
     ];
 
+    // supplier credit notes with something left (null: not installed yet)
+    const credits = await loadCredits();
+    const creditTaken = {}; // what the payees listed so far have claimed of each note
+    const creditBtn = `<button class="btn btn-ghost btn-sm" id="dis-credits" title="Credit notes from suppliers — taken off the next transfer to them">🧾 Credit notes${
+      credits && credits.length ? ` (${credits.length})` : ""
+    }</button>`;
+    const wireCredits = () =>
+      $("#dis-credits", root)?.addEventListener("click", () =>
+        openCreditNotes({
+          suppliers: [...new Set(items.filter((it) => it.type === "payment").map((it) => it.r.payee_name).filter(Boolean))],
+          currencies: [...new Set(items.map((it) => TYPES[it.type].currency(it.r)).filter(Boolean))],
+        })
+      );
+
     if (!items.length) {
       root.innerHTML =
         '<div class="card panel empty"><div class="big">🎉</div><h3>All settled</h3>' +
-        '<p class="sub">No approved items are waiting to be paid.</p></div>';
+        '<p class="sub">No approved items are waiting to be paid.</p>' + creditBtn + "</div>";
+      wireCredits();
       return;
     }
 
@@ -7347,6 +7862,7 @@
           Object.keys(groups).length === 1 ? "" : "s"
         } awaiting payment.</span>
         <span class="spacer"></span>
+        ${creditBtn}
         <button class="btn btn-ghost btn-sm" id="dis-sel-all" title="Tick every item on this page">☑️ Select all</button>
         <button class="btn btn-ghost btn-sm" id="print-all">🖨️ Print all pending payments</button>
       </div>
@@ -7413,7 +7929,18 @@
       const destHtml = byPayOrder(Object.keys(dests), payRank)
         .map((dk) => {
           const d = dests[dk];
-          destList.push({ uid, items: d.items, label: d.label, bank: d.bank, acct: d.acct, holder: d.holder });
+          // credit notes this supplier has open, and what the transfer comes to
+          const plan = creditPlan(d.items, credits || [], creditTaken);
+          const dTotals = {};
+          d.items.forEach((it) => {
+            const c = TYPES[it.type].currency(it.r) || "IDR";
+            dTotals[c] = (dTotals[c] || 0) + remainingOf(it.type, it.r);
+          });
+          const cn = creditNetText(dTotals, plan);
+          const creditLine = cn
+            ? `<div class="dest-credit">🧾 Credit note${plan.list.length === 1 ? "" : "s"}${cn.names ? " " + esc(cn.names) : ""}: <b>${cn.off}</b> comes off — ${cn.covered ? "<b>nothing left to transfer</b>" : `transfer <b>${cn.net}</b>`}</div>`
+            : "";
+          destList.push({ uid, items: d.items, label: d.label, bank: d.bank, acct: d.acct, holder: d.holder, credit: plan });
           const di = destList.length - 1;
           const destSortKey = "d:" + uid + "|" + dk;
           liveKeys.push(destSortKey);
@@ -7462,6 +7989,7 @@
                   <div>
                     <div class="dest-name"><span class="pay-order"></span>${esc(d.label)}</div>
                     <div class="dest-bank">${acctLine}</div>
+                    ${creditLine}
                   </div>
                 </div>
                 <div class="dest-actions">
@@ -7566,6 +8094,7 @@
         if (it) openPaymentModal([it]);
       })
     );
+    wireCredits();
     // one sheet for the whole payment run
     $("#print-all")?.addEventListener("click", () => printAllDisbursements(orderedDests(), profMap));
 
@@ -7573,7 +8102,7 @@
     $$(".print-group", root).forEach((b) =>
       b.addEventListener("click", (e) => {
         e.stopPropagation();
-        printDisbursement(profMap[b.dataset.uid] || {}, groups[b.dataset.uid] || []);
+        printDisbursement(profMap[b.dataset.uid] || {}, groups[b.dataset.uid] || [], credits || []);
       })
     );
     // pay ALL of one employee's items in one payment entry
@@ -7694,7 +8223,15 @@
           totals[c] = (totals[c] || 0) + a;
           grand[c] = (grand[c] || 0) + a;
         });
-        const totalStr = Object.entries(totals).map(([c, v]) => money(v, c)).join(" + ");
+        // a credit note comes off the transfer: the block shows what to send
+        const cn = creditNetText(totals, d.credit);
+        if (cn) Object.entries(d.credit.off).forEach(([c, v]) => (grand[c] = (grand[c] || 0) - v));
+        const totalStr = cn ? cn.net : Object.entries(totals).map(([c, v]) => money(v, c)).join(" + ");
+        const creditHtml = cn
+          ? `<div class="credit">Invoices ${esc(Object.entries(totals).map(([c, v]) => money(v, c)).join(" + "))} less credit note${
+              d.credit.list.length === 1 ? "" : "s"
+            }${cn.names ? " " + esc(cn.names) : ""} ${esc(cn.off)} — <b>${cn.covered ? "nothing to transfer, the credit note covers it" : "transfer " + esc(cn.net)}</b></div>`
+          : "";
         const rows = d.items
           .map(
             (it, i) => `<tr>
@@ -7734,6 +8271,7 @@
               <thead><tr><th>#</th><th>Type</th><th>Description</th><th>Requested by</th><th class="r">Amount</th></tr></thead>
               <tbody>${rows}</tbody>
             </table>
+            ${creditHtml}
           </div>`;
       });
     });
@@ -7762,6 +8300,7 @@
         td.r, th.r { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
         td .part { font-size:10px; color:#8a5a12; white-space:normal; margin-top:2px; }
         tbody tr:last-child td { border-bottom:0; }
+        .credit { padding:8px 12px; font-size:12px; background:#fdf3e0; color:#6b4a0f; border-top:1px solid #eef2ef; border-radius:0 0 8px 8px; }
         .grand { display:flex; justify-content:space-between; align-items:baseline; border-top:3px solid #157347; margin-top:18px; padding-top:12px; font-size:16px; }
         .grand .v { font-size:20px; font-weight:800; color:#0f5132; font-variant-numeric:tabular-nums; }
         .note { margin-top:18px; font-size:12.5px; color:#35443c; }
@@ -7795,7 +8334,7 @@
 
   // Build a printable "Payment Disbursement Instruction" for one employee and
   // open the browser print dialog (where the user can "Save as PDF").
-  function printDisbursement(p, groupItems) {
+  function printDisbursement(p, groupItems, credits = []) {
     const name = p.full_name || p.email || "Unknown user";
     const today = new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "long", year: "numeric" });
 
@@ -7804,7 +8343,16 @@
       const cur = TYPES[it.type].currency(it.r) || "IDR";
       totals[cur] = (totals[cur] || 0) + remainingOf(it.type, it.r);
     });
-    const totalStr = Object.entries(totals).map(([c, v]) => money(v, c)).join("  +  ");
+    // supplier credit notes come off what is transferred
+    const plan = creditPlan(groupItems, credits);
+    const cn = creditNetText(totals, plan);
+    const grossStr = Object.entries(totals).map(([c, v]) => money(v, c)).join("  +  ");
+    const totalStr = cn ? cn.net : grossStr;
+    const creditHtml = cn
+      ? `<div style="margin-top:12px;padding:8px 12px;font-size:12.5px;background:#fdf3e0;color:#6b4a0f;border-radius:8px;text-align:right">Items ${esc(grossStr)} less credit note${plan.list.length === 1 ? "" : "s"}: ${plan.list
+          .map((x) => `${esc(creditName(x.note))} (${esc(x.note.payee_name)}) ${esc(money(x.use, x.note.currency))}`)
+          .join(", ")}</div>`
+      : "";
 
     const rekText = p.bank_account_number
       ? `${p.bank_name || "Bank"} — ${p.bank_account_number}${p.bank_account_name ? " (" + p.bank_account_name + ")" : ""}`
@@ -7885,6 +8433,7 @@
         <thead><tr><th>#</th><th>Type</th><th>Description</th><th>Approved</th><th class="r">Amount</th><th>Pay to account</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
+      ${creditHtml}
       <div class="total"><span>Total to transfer</span><span class="val">${esc(totalStr)}</span></div>
       <div class="note">Please process the transfer(s) listed above to the indicated account(s) and confirm once completed.</div>
       <div class="sign">
