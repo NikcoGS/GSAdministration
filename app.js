@@ -62,6 +62,7 @@
     adminModule: "payment", // "payment" | "trip" | "petty"
     users: null,            // cached user_directory rows
     recvFilter: "assigned", // "assigned" | "mine" | "all"
+    recvSearch: "",
     movFilter: "assigned",
     trackModule: "receiving", // admin tracking: "receiving" | "movement"
     trackFilter: "all",
@@ -2231,6 +2232,28 @@
   const recvBadge = (r) =>
     `<span class="badge ${r.status === "confirmed" && r.closed_short ? "short" : r.status}">${recvLabel(r)}</span>`;
 
+  // Escaped text with every search term wrapped in <mark>.
+  const markTerms = (text, terms) => {
+    const str = String(text ?? "");
+    const low = str.toLowerCase();
+    // a few letters change length when lower-cased; skip the highlight then
+    if (!terms.length || low.length !== str.length) return esc(str);
+    const spans = [];
+    terms.forEach((t) => {
+      for (let i = low.indexOf(t); i !== -1; i = low.indexOf(t, i + t.length)) spans.push([i, i + t.length]);
+    });
+    if (!spans.length) return esc(str);
+    spans.sort((a, b) => a[0] - b[0]);
+    let out = "", at = 0;
+    spans.forEach(([from, to]) => {
+      if (to <= at) return;
+      const start = Math.max(from, at);
+      out += esc(str.slice(at, start)) + "<mark>" + esc(str.slice(start, to)) + "</mark>";
+      at = to;
+    });
+    return out + esc(str.slice(at));
+  };
+
   // ==========================================================================
   //  VIEW: RECEIVING (list)
   // ==========================================================================
@@ -2263,160 +2286,277 @@
     const dismissed = new Set((dismissals || []).map((d) => d.payment_request_id));
     const notLinked = (purchases || []).filter((p) => !linked.has(p.id));
     const toReceive = notLinked.filter((p) => !dismissed.has(p.id));
-    const hiddenCount = notLinked.length - toReceive.length;
 
-    const f = state.recvFilter;
-    const rows = (data || []).filter((r) =>
-      f === "assigned" ? r.assigned_to === state.user.id :
-      f === "mine" ? r.created_by === state.user.id : true
-    );
+    // ---- search: item name, supplier name, invoice / PO number -------------
+    // A receiving started from a purchase is also found by that invoice's
+    // number and items. The receiving's own lines are read once, and only
+    // when somebody actually searches.
+    const purchById = {};
+    (purchases || []).forEach((p) => (purchById[p.id] = p));
+    const itemsOf = (p) =>
+      Array.isArray(p?.items)
+        ? p.items.map((i) => `${i.item_name || ""} ${i.item_code || ""}`.trim()).filter(Boolean)
+        : [];
+    let lineMap = null, lineLoad = null;
+    const loadLines = () =>
+      lineLoad ||
+      (lineLoad = (async () => {
+        const map = {};
+        // PostgREST pages at 1,000 rows
+        for (let from = 0; ; from += 1000) {
+          const { data: part, error: lErr } = await sb
+            .from("receiving_lines").select("order_id,item_name").order("id").range(from, from + 999);
+          if (lErr || !part) break;
+          part.forEach((l) => (map[l.order_id] = map[l.order_id] || []).push(l.item_name || ""));
+          if (part.length < 1000) break;
+        }
+        lineMap = map;
+      })());
+    const linesOf = (r) => (lineMap && lineMap[r.id]) || [];
+    const lower = (v) => String(v ?? "").toLowerCase();
+    // every word typed has to be somewhere in the row; any order, any field
+    const hasAll = (text, ts) => { const t = lower(text); return ts.every((x) => t.includes(x)); };
+    const hasAny = (text, ts) => { const t = lower(text); return ts.some((x) => t.includes(x)); };
+    const orderHit = (r, ts) => {
+      const p = purchById[r.payment_request_id];
+      return hasAll(
+        [r.ref_number, r.supplier, p?.ref_number, p?.payee_name, ...linesOf(r), ...itemsOf(p)].join("\n"), ts);
+    };
+    const purchHit = (p, ts) => hasAll([p.ref_number, p.payee_name, p.title, ...itemsOf(p)].join("\n"), ts);
+    // What matched, when it is not something the row already shows: of the
+    // words the row itself does not carry, the entries holding the most.
+    const why = (shown, extras, ts) => {
+      const seen = lower(shown.join("\n"));
+      const need = ts.filter((x) => !seen.includes(x));
+      if (!need.length) return "";
+      const score = (x) => { const t = lower(x.text); return need.filter((n) => t.includes(n)).length; };
+      const best = extras.reduce((m, x) => Math.max(m, score(x)), 0);
+      if (!best) return "";
+      const bits = extras.filter((x) => score(x) === best);
+      return `<div class="match-why">${bits
+        .slice(0, 2)
+        .map((x) => esc(x.pre || "") + markTerms(x.text, ts))
+        .join(" · ")}${bits.length > 2 ? ` · +${bits.length - 2} more` : ""}</div>`;
+    };
+    const orderWhy = (r, ts) => {
+      const p = purchById[r.payment_request_id];
+      // the invoice's items only when the receiving's own lines do not explain the match
+      const own = [...new Set(linesOf(r))];
+      const its = own.some((x) => hasAny(x, ts)) ? own : itemsOf(p);
+      return why([r.ref_number, r.supplier], [
+        ...(p && lower(p.ref_number) !== lower(r.ref_number) ? [{ pre: "Invoice no. ", text: p.ref_number }] : []),
+        ...(p && lower(p.payee_name) !== lower(r.supplier) ? [{ pre: "Supplier on the invoice: ", text: p.payee_name }] : []),
+        ...its.map((text) => ({ text })),
+      ], ts);
+    };
+    const purchWhy = (p, ts) =>
+      why([p.ref_number, p.payee_name, p.title], itemsOf(p).map((text) => ({ text })), ts);
 
     const pillOpts = [["assigned", "Assigned to me"], ["mine", "Created by me"], ["all", "All"]];
-    let html = "";
+    const hidden = notLinked.filter((p) => dismissed.has(p.id));
+    const dirNameMap = {};
+    (state.users || []).forEach((u) => (dirNameMap[u.id] = u.full_name || u.email));
 
-    if (toReceive.length) {
-      html += `<div class="card panel" style="margin-bottom:16px">
-        <h3 style="margin:0 0 4px">📦 Approved purchases ready to receive</h3>
-        <p class="sub">These supplier payments were approved — start the receiving process when the goods arrive.</p>
-        <div class="table-wrap"><table>
-          <thead><tr><th>Ref / PO</th><th>Supplier</th><th>Purchase</th><th>Approved</th><th></th></tr></thead>
-          <tbody>${toReceive
-            .map(
-              (p) => `<tr data-pid="${p.id}">
-                <td>${esc(p.ref_number || "—")}</td>
-                <td>${esc(p.payee_name)}</td>
-                <td>${esc(p.title)}</td>
-                <td>${fmtDate(p.reviewed_at)}</td>
-                <td style="white-space:nowrap">
-                  <button class="btn btn-primary btn-sm start-recv" data-id="${p.id}">📥 Start receiving</button>
-                  ${dismissAvailable
-                    ? `<button class="btn btn-ghost btn-sm dismiss-recv" data-id="${p.id}" title="No goods to receive — remove from this list">✕</button>`
-                    : ""}
-                </td>
-              </tr>`
-            )
-            .join("")}</tbody></table></div>
-        ${
-          hiddenCount
-            ? `<p class="sub" style="margin:10px 0 0">${hiddenCount} purchase${
-                hiddenCount === 1 ? "" : "s"
-              } marked as needing no receiving. <a href="#" id="show-dismissed">Show them</a></p>`
-            : ""
-        }
-      </div>`;
-    } else if (hiddenCount) {
-      html += `<div class="card panel" style="margin-bottom:16px">
-        <p class="sub" style="margin:0">${hiddenCount} approved purchase${
-          hiddenCount === 1 ? "" : "s"
-        } marked as needing no receiving. <a href="#" id="show-dismissed">Show them</a></p>
-      </div>`;
-    }
+    // the search box stays put; only the lists under it are redrawn while typing
+    root.innerHTML = `
+      <div class="toolbar">
+        <input id="recv-search" placeholder="Search item, supplier or invoice no…" autocomplete="off"
+               value="${esc(state.recvSearch || "")}" />
+        <button class="btn btn-ghost btn-sm${state.recvSearch ? "" : " hidden"}" id="recv-clear">✕ Clear</button>
+      </div>
+      <div id="recv-body"></div>`;
+    const body = $("#recv-body");
+    const searchBox = $("#recv-search");
+    const clearBtn = $("#recv-clear");
+    const setSearch = (text) => {
+      state.recvSearch = text;
+      if (searchBox.value !== text) searchBox.value = text;
+      clearBtn.classList.toggle("hidden", !text);
+      draw();
+    };
+    searchBox.addEventListener("input", () => setSearch(searchBox.value));
+    clearBtn.addEventListener("click", () => { setSearch(""); searchBox.focus(); });
 
-    html += filterPills(f, pillOpts);
+    function draw() {
+      const ts = lower(state.recvSearch).split(/\s+/).filter(Boolean);
+      const searching = ts.length > 0;
+      // item names are on the lines: fetch them on the first search, then draw again
+      if (searching && !lineMap) loadLines().then(() => { if (body.isConnected) draw(); });
+      const hl = (v) => markTerms(v, ts);
 
-    if (!rows.length) {
-      html +=
-        '<div class="card panel empty"><div class="big">📥</div><h3>Nothing here</h3>' +
-        '<p class="sub">No receiving orders in this filter.</p>' +
-        '<button class="btn btn-primary" data-nav="#newreceiving">➕ New Receiving</button></div>';
-    } else {
-      html += `<div class="card table-wrap"><table>
-        <thead><tr><th>Ref / PO</th><th>Supplier</th><th>Site</th><th>Created by</th><th>Assigned to</th><th>Status</th></tr></thead>
-        <tbody>${rows
-          .map(
-            (r) => `<tr data-id="${r.id}">
-              <td>${esc(r.ref_number || "—")}</td>
-              <td>${esc(r.supplier || "—")}</td>
-              <td>${esc(r.location)}</td>
-              <td>${esc(userName(r.created_by))}</td>
-              <td>${esc(userName(r.assigned_to))}</td>
-              <td>${recvBadge(r)}</td>
-            </tr>`
-          )
-          .join("")}</tbody></table></div>`;
-    }
-    root.innerHTML = html;
+      const f = state.recvFilter;
+      const ready = searching ? toReceive.filter((p) => purchHit(p, ts)) : toReceive;
+      const shownHidden = searching ? hidden.filter((p) => purchHit(p, ts)) : hidden;
+      const found = searching ? (data || []).filter((r) => orderHit(r, ts)) : data || [];
+      const rows = found.filter((r) =>
+        f === "assigned" ? r.assigned_to === state.user.id :
+        f === "mine" ? r.created_by === state.user.id : true
+      );
+      // matches the chosen filter is hiding
+      const elsewhere = searching ? found.length - rows.length : 0;
+      const hiddenLine = (approved) =>
+        `${shownHidden.length} ${searching ? "matching " : ""}${approved ? "approved " : ""}purchase${
+          shownHidden.length === 1 ? "" : "s"
+        } marked as needing no receiving. <a href="#" id="show-dismissed">Show ${shownHidden.length === 1 ? "it" : "them"}</a>`;
 
-    $$(".filter-pill", root).forEach((p) =>
-      p.addEventListener("click", () => { state.recvFilter = p.dataset.filter; renderReceiving(); })
-    );
-    $$("tbody tr", root).forEach((tr) =>
-      tr.addEventListener("click", () => {
-        const r = rows.find((x) => x.id === tr.dataset.id);
-        if (r) openReceivingDetail(r);
-      })
-    );
-    $$(".start-recv", root).forEach((b) =>
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const p = toReceive.find((x) => x.id === b.dataset.id);
-        if (!p) return;
-        state.prefillReceiving = p;
-        location.hash = "#newreceiving";
-      })
-    );
-
-    // mark a purchase as "no goods to receive" (service invoices, fees, …)
-    $$(".dismiss-recv", root).forEach((b) =>
-      b.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const p = toReceive.find((x) => x.id === b.dataset.id);
-        if (!p) return;
-        if (!confirm(`Remove "${p.ref_number || p.title}" from the receiving list?\n\nUse this for invoices with no goods to check (services, courier, commission). It can be restored later.`)) return;
-        b.disabled = true;
-        const { error: dErr } = await sb.from("receiving_dismissals").insert({
-          payment_request_id: p.id, dismissed_by: state.user.id,
-        });
-        if (dErr) { toast(friendlyError(dErr), "error"); b.disabled = false; return; }
-        toast("Removed from the receiving list");
-        renderReceiving();
-      })
-    );
-
-    // restore anything previously dismissed
-    $("#show-dismissed")?.addEventListener("click", async (e) => {
-      e.preventDefault();
-      const hidden = notLinked.filter((p) => dismissed.has(p.id));
-      const card = el(`
-        <div>
-          <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
-            <h3 style="margin:0">Purchases needing no receiving</h3>
-            <button class="btn btn-ghost btn-sm" data-close>✕</button>
-          </div>
-          <p class="sub">These were removed from the receiving list. Restore any that do have goods to check.</p>
+      let html = "";
+      if (ready.length) {
+        html += `<div class="card panel" style="margin-bottom:16px">
+          <h3 style="margin:0 0 4px">📦 Approved purchases ready to receive</h3>
+          <p class="sub">These supplier payments were approved — start the receiving process when the goods arrive.</p>
           <div class="table-wrap"><table>
-            <thead><tr><th>Ref / PO</th><th>Supplier</th><th>Purchase</th><th></th></tr></thead>
-            <tbody>${hidden
+            <thead><tr><th>Ref / PO</th><th>Supplier</th><th>Purchase</th><th>Approved</th><th></th></tr></thead>
+            <tbody>${ready
               .map(
-                (p) => `<tr><td>${esc(p.ref_number || "—")}</td><td>${esc(p.payee_name || "—")}</td>
-                  <td>${esc(p.title || "")}</td>
-                  <td><button class="btn btn-ghost btn-sm restore-recv" data-id="${p.id}">↩︎ Restore</button></td></tr>`
+                (p) => `<tr data-pid="${p.id}">
+                  <td>${hl(p.ref_number || "—")}</td>
+                  <td>${hl(p.payee_name)}</td>
+                  <td>${hl(p.title)}${purchWhy(p, ts)}</td>
+                  <td>${fmtDate(p.reviewed_at)}</td>
+                  <td style="white-space:nowrap">
+                    <button class="btn btn-primary btn-sm start-recv" data-id="${p.id}">📥 Start receiving</button>
+                    ${dismissAvailable
+                      ? `<button class="btn btn-ghost btn-sm dismiss-recv" data-id="${p.id}" title="No goods to receive — remove from this list">✕</button>`
+                      : ""}
+                  </td>
+                </tr>`
               )
               .join("")}</tbody></table></div>
-        </div>`);
-      openModal(card);
-      $$(".restore-recv", card).forEach((rb) =>
-        rb.addEventListener("click", async () => {
-          rb.disabled = true;
-          const { error: rErr } = await sb
-            .from("receiving_dismissals").delete().eq("payment_request_id", rb.dataset.id);
-          if (rErr) { toast(friendlyError(rErr), "error"); rb.disabled = false; return; }
-          closeModal();
-          toast("Restored to the receiving list");
+          ${shownHidden.length ? `<p class="sub" style="margin:10px 0 0">${hiddenLine(false)}</p>` : ""}
+        </div>`;
+      } else if (shownHidden.length) {
+        html += `<div class="card panel" style="margin-bottom:16px">
+          <p class="sub" style="margin:0">${hiddenLine(true)}</p>
+        </div>`;
+      }
+
+      html += filterPills(f, pillOpts);
+      const typed = esc(String(state.recvSearch || "").trim());
+      if (elsewhere && rows.length)
+        html += `<p class="recv-note">${elsewhere} more receiving order${
+          elsewhere === 1 ? " matches" : "s match"
+        } under <b>All</b>. <a href="#" id="recv-show-all">Show ${elsewhere === 1 ? "it" : "them"}</a></p>`;
+
+      if (rows.length) {
+        html += `<div class="card table-wrap"><table>
+          <thead><tr><th>Ref / PO</th><th>Supplier</th><th>Site</th><th>Created by</th><th>Assigned to</th><th>Status</th></tr></thead>
+          <tbody>${rows
+            .map(
+              (r) => `<tr data-id="${r.id}">
+                <td>${hl(r.ref_number || "—")}</td>
+                <td>${hl(r.supplier || "—")}${orderWhy(r, ts)}</td>
+                <td>${esc(r.location)}</td>
+                <td>${esc(userName(r.created_by))}</td>
+                <td>${esc(userName(r.assigned_to))}</td>
+                <td>${recvBadge(r)}</td>
+              </tr>`
+            )
+            .join("")}</tbody></table></div>`;
+      } else if (elsewhere) {
+        html +=
+          '<div class="card panel empty"><div class="big">🔍</div><h3>Nothing in this filter</h3>' +
+          `<p class="sub">${elsewhere} receiving order${elsewhere === 1 ? " matches" : "s match"} “${typed}” under <b>All</b>.</p>` +
+          `<button class="btn btn-primary" id="recv-show-all">Show ${elsewhere === 1 ? "it" : "them"}</button></div>`;
+      } else if (searching && !lineMap) {
+        html += '<div class="loading">Searching…</div>';
+      } else if (searching) {
+        html +=
+          '<div class="card panel empty"><div class="big">🔍</div><h3>Nothing matches</h3>' +
+          `<p class="sub">No receiving order matches “${typed}”.</p>` +
+          '<button class="btn btn-ghost" id="recv-clear-2">Clear search</button></div>';
+      } else {
+        html +=
+          '<div class="card panel empty"><div class="big">📥</div><h3>Nothing here</h3>' +
+          '<p class="sub">No receiving orders in this filter.</p>' +
+          '<button class="btn btn-primary" data-nav="#newreceiving">➕ New Receiving</button></div>';
+      }
+      body.innerHTML = html;
+
+      $$(".filter-pill", body).forEach((p) =>
+        p.addEventListener("click", () => { state.recvFilter = p.dataset.filter; draw(); })
+      );
+      $("#recv-show-all")?.addEventListener("click", (e) => {
+        e.preventDefault();
+        state.recvFilter = "all";
+        draw();
+      });
+      $("#recv-clear-2")?.addEventListener("click", () => { setSearch(""); searchBox.focus(); });
+      $$("tbody tr[data-id]", body).forEach((tr) =>
+        tr.addEventListener("click", () => {
+          const r = rows.find((x) => x.id === tr.dataset.id);
+          if (r) openReceivingDetail(r);
+        })
+      );
+      $$(".start-recv", body).forEach((b) =>
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const p = toReceive.find((x) => x.id === b.dataset.id);
+          if (!p) return;
+          state.prefillReceiving = p;
+          location.hash = "#newreceiving";
+        })
+      );
+
+      // mark a purchase as "no goods to receive" (service invoices, fees, …)
+      $$(".dismiss-recv", body).forEach((b) =>
+        b.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const p = toReceive.find((x) => x.id === b.dataset.id);
+          if (!p) return;
+          if (!confirm(`Remove "${p.ref_number || p.title}" from the receiving list?\n\nUse this for invoices with no goods to check (services, courier, commission). It can be restored later.`)) return;
+          b.disabled = true;
+          const { error: dErr } = await sb.from("receiving_dismissals").insert({
+            payment_request_id: p.id, dismissed_by: state.user.id,
+          });
+          if (dErr) { toast(friendlyError(dErr), "error"); b.disabled = false; return; }
+          toast("Removed from the receiving list");
           renderReceiving();
         })
       );
-    });
-    // purchase rows open the payment request's detail popup
-    const dirNameMap = {};
-    (state.users || []).forEach((u) => (dirNameMap[u.id] = u.full_name || u.email));
-    $$("tr[data-pid]", root).forEach((tr) =>
-      tr.addEventListener("click", (e) => {
-        if (e.target.closest(".start-recv, .dismiss-recv")) return;
-        const p = toReceive.find((x) => x.id === tr.dataset.pid);
-        if (p) openDetail(p, state.profile.role === "admin", dirNameMap, "payment", { hidePrices: true });
-      })
-    );
+
+      // restore anything previously dismissed
+      $("#show-dismissed")?.addEventListener("click", async (e) => {
+        e.preventDefault();
+        const card = el(`
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
+              <h3 style="margin:0">Purchases needing no receiving</h3>
+              <button class="btn btn-ghost btn-sm" data-close>✕</button>
+            </div>
+            <p class="sub">These were removed from the receiving list. Restore any that do have goods to check.</p>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Ref / PO</th><th>Supplier</th><th>Purchase</th><th></th></tr></thead>
+              <tbody>${shownHidden
+                .map(
+                  (p) => `<tr><td>${hl(p.ref_number || "—")}</td><td>${hl(p.payee_name || "—")}</td>
+                    <td>${hl(p.title || "")}${purchWhy(p, ts)}</td>
+                    <td><button class="btn btn-ghost btn-sm restore-recv" data-id="${p.id}">↩︎ Restore</button></td></tr>`
+                )
+                .join("")}</tbody></table></div>
+          </div>`);
+        openModal(card);
+        $$(".restore-recv", card).forEach((rb) =>
+          rb.addEventListener("click", async () => {
+            rb.disabled = true;
+            const { error: rErr } = await sb
+              .from("receiving_dismissals").delete().eq("payment_request_id", rb.dataset.id);
+            if (rErr) { toast(friendlyError(rErr), "error"); rb.disabled = false; return; }
+            closeModal();
+            toast("Restored to the receiving list");
+            renderReceiving();
+          })
+        );
+      });
+      // purchase rows open the payment request's detail popup
+      $$("tr[data-pid]", body).forEach((tr) =>
+        tr.addEventListener("click", (e) => {
+          if (e.target.closest(".start-recv, .dismiss-recv")) return;
+          const p = toReceive.find((x) => x.id === tr.dataset.pid);
+          if (p) openDetail(p, state.profile.role === "admin", dirNameMap, "payment", { hidePrices: true });
+        })
+      );
+    }
+    draw();
   }
 
   // ==========================================================================
@@ -2616,6 +2756,7 @@
       if (lErr) throw lErr;
 
       toast("Receiving created ✔ — assigned to " + userName(form.assigned_to.value));
+      state.recvSearch = "";   // an earlier search must not hide the new receiving
       location.hash = "#receiving";
     } catch (err) {
       if (orderId) await sb.from("receiving_orders").delete().eq("id", orderId);
