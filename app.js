@@ -66,6 +66,7 @@
     movFilter: "assigned",
     trackModule: "receiving", // admin tracking: "receiving" | "movement"
     trackFilter: "all",
+    trackSearch: "",
     purchAll: null,           // cached purchasing book rows
     batchRows: null,          // batch upload: one row per file
     batchDefault: "supplier",
@@ -2254,6 +2255,103 @@
     return out + esc(str.slice(at));
   };
 
+  // ---- list search, shared by Receiving and Site Ops Tracking --------------
+  const lowerOf = (v) => String(v ?? "").toLowerCase();
+  const termsOf = (text) => lowerOf(text).split(/\s+/).filter(Boolean);
+  // every word typed has to be somewhere in the row; any order, any field
+  const hasAll = (text, ts) => { const t = lowerOf(text); return ts.every((x) => t.includes(x)); };
+  const hasAny = (text, ts) => { const t = lowerOf(text); return ts.some((x) => t.includes(x)); };
+  // What matched, when it is not something the row already shows: of the
+  // words the row itself does not carry, the entries holding the most.
+  const matchWhy = (shown, extras, ts) => {
+    const seen = lowerOf(shown.join("\n"));
+    const need = ts.filter((x) => !seen.includes(x));
+    if (!need.length) return "";
+    const score = (x) => { const t = lowerOf(x.text); return need.filter((n) => t.includes(n)).length; };
+    const best = extras.reduce((m, x) => Math.max(m, score(x)), 0);
+    if (!best) return "";
+    const bits = extras.filter((x) => score(x) === best);
+    return `<div class="match-why">${bits
+      .slice(0, 2)
+      .map((x) => esc(x.pre || "") + markTerms(x.text, ts))
+      .join(" · ")}${bits.length > 2 ? ` · +${bits.length - 2} more` : ""}</div>`;
+  };
+  // Item names of a lines table, grouped by the record they belong to.
+  async function itemNamesBy(table, key) {
+    const map = {};
+    // PostgREST pages at 1,000 rows
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await sb.from(table).select(`${key},item_name`).order("id").range(from, from + 999);
+      if (error || !data) break;
+      data.forEach((l) => (map[l[key]] = map[l[key]] || []).push(l.item_name || ""));
+      if (data.length < 1000) break;
+    }
+    return map;
+  }
+  const invoiceItems = (p) =>
+    Array.isArray(p?.items)
+      ? p.items.map((i) => `${i.item_name || ""} ${i.item_code || ""}`.trim()).filter(Boolean)
+      : [];
+  // The invoices a list of receivings was started from, by id. `known` are the
+  // ones already on the page, which are not read again.
+  async function linkedInvoices(orders, known = {}) {
+    const map = {};
+    const ids = [...new Set(orders.map((o) => o.payment_request_id).filter((id) => id && !known[id]))];
+    for (let i = 0; i < ids.length; i += 100) {
+      const { data } = await sb
+        .from("payment_requests").select("id,ref_number,payee_name,items").in("id", ids.slice(i, i + 100));
+      (data || []).forEach((p) => (map[p.id] = p));
+    }
+    return map;
+  }
+  // A receiving is found by its own number, supplier and items, and by the
+  // number, supplier and items of the invoice it was started from (p).
+  const recvHit = (r, p, lines, ts) =>
+    hasAll([r.ref_number, r.supplier, p?.ref_number, p?.payee_name, ...lines, ...invoiceItems(p)].join("\n"), ts);
+  const recvWhy = (r, p, lines, ts) => {
+    // the invoice's items only when the receiving's own lines do not explain the match
+    const own = [...new Set(lines)];
+    const its = own.some((x) => hasAny(x, ts)) ? own : invoiceItems(p);
+    return matchWhy([r.ref_number, r.supplier], [
+      ...(p && lowerOf(p.ref_number) !== lowerOf(r.ref_number) ? [{ pre: "Invoice no. ", text: p.ref_number }] : []),
+      ...(p && lowerOf(p.payee_name) !== lowerOf(r.supplier) ? [{ pre: "Supplier on the invoice: ", text: p.payee_name }] : []),
+      ...its.map((text) => ({ text })),
+    ], ts);
+  };
+  // The box sits outside the part of the page that is redrawn, so typing keeps
+  // its place. wireSearchBox returns set(text), used by "Clear search".
+  const searchBoxHtml = (id, text, placeholder) =>
+    `<input id="${id}" class="list-search" placeholder="${esc(placeholder)}" autocomplete="off" value="${esc(text || "")}" />
+     <button class="btn btn-ghost btn-sm${text ? "" : " hidden"}" id="${id}-clear">✕ Clear</button>`;
+  function wireSearchBox(id, onChange) {
+    const box = $("#" + id), clear = $("#" + id + "-clear");
+    const set = (text) => {
+      if (box.value !== text) box.value = text;
+      clear.classList.toggle("hidden", !text);
+      onChange(text);
+    };
+    box.addEventListener("input", () => set(box.value));
+    clear.addEventListener("click", () => { set(""); box.focus(); });
+    return (text) => { set(text); box.focus(); };
+  }
+  // matches the chosen filter is hiding, while it still shows some …
+  const matchWord = (n) => (n === 1 ? " matches" : "s match");
+  const searchMore = (n, noun) =>
+    `<p class="search-note">${n} more ${noun}${matchWord(n)} under <b>All</b>. <a href="#" data-show-all>Show ${
+      n === 1 ? "it" : "them"}</a></p>`;
+  // … and what stands in for the list when a search leaves it empty
+  const searchEmpty = (text, noun, elsewhere, loading) => {
+    const typed = esc(String(text || "").trim());
+    if (elsewhere)
+      return '<div class="card panel empty"><div class="big">🔍</div><h3>Nothing in this filter</h3>' +
+        `<p class="sub">${elsewhere} ${noun}${matchWord(elsewhere)} “${typed}” under <b>All</b>.</p>` +
+        `<button class="btn btn-primary" data-show-all>Show ${elsewhere === 1 ? "it" : "them"}</button></div>`;
+    if (loading) return '<div class="loading">Searching…</div>';
+    return '<div class="card panel empty"><div class="big">🔍</div><h3>Nothing matches</h3>' +
+      `<p class="sub">No ${noun} matches “${typed}”.</p>` +
+      '<button class="btn btn-ghost" data-clear-search>Clear search</button></div>';
+  };
+
   // ==========================================================================
   //  VIEW: RECEIVING (list)
   // ==========================================================================
@@ -2289,68 +2387,29 @@
 
     // ---- search: item name, supplier name, invoice / PO number -------------
     // A receiving started from a purchase is also found by that invoice's
-    // number and items. The receiving's own lines are read once, and only
-    // when somebody actually searches.
+    // number and items. Item names, and invoices not already on the page, are
+    // read once and only when somebody actually searches.
     const purchById = {};
     (purchases || []).forEach((p) => (purchById[p.id] = p));
-    const itemsOf = (p) =>
-      Array.isArray(p?.items)
-        ? p.items.map((i) => `${i.item_name || ""} ${i.item_code || ""}`.trim()).filter(Boolean)
-        : [];
     let lineMap = null, lineLoad = null;
     const loadLines = () =>
       lineLoad ||
       (lineLoad = (async () => {
-        const map = {};
-        // PostgREST pages at 1,000 rows
-        for (let from = 0; ; from += 1000) {
-          const { data: part, error: lErr } = await sb
-            .from("receiving_lines").select("order_id,item_name").order("id").range(from, from + 999);
-          if (lErr || !part) break;
-          part.forEach((l) => (map[l.order_id] = map[l.order_id] || []).push(l.item_name || ""));
-          if (part.length < 1000) break;
-        }
-        lineMap = map;
+        let names = {};
+        try {
+          const [n, invoices] = await Promise.all([
+            itemNamesBy("receiving_lines", "order_id"), linkedInvoices(data || [], purchById)]);
+          names = n;
+          Object.assign(purchById, invoices);
+        } catch (_) { /* search what is already on the page */ }
+        lineMap = names;
       })());
     const linesOf = (r) => (lineMap && lineMap[r.id]) || [];
-    const lower = (v) => String(v ?? "").toLowerCase();
-    // every word typed has to be somewhere in the row; any order, any field
-    const hasAll = (text, ts) => { const t = lower(text); return ts.every((x) => t.includes(x)); };
-    const hasAny = (text, ts) => { const t = lower(text); return ts.some((x) => t.includes(x)); };
-    const orderHit = (r, ts) => {
-      const p = purchById[r.payment_request_id];
-      return hasAll(
-        [r.ref_number, r.supplier, p?.ref_number, p?.payee_name, ...linesOf(r), ...itemsOf(p)].join("\n"), ts);
-    };
-    const purchHit = (p, ts) => hasAll([p.ref_number, p.payee_name, p.title, ...itemsOf(p)].join("\n"), ts);
-    // What matched, when it is not something the row already shows: of the
-    // words the row itself does not carry, the entries holding the most.
-    const why = (shown, extras, ts) => {
-      const seen = lower(shown.join("\n"));
-      const need = ts.filter((x) => !seen.includes(x));
-      if (!need.length) return "";
-      const score = (x) => { const t = lower(x.text); return need.filter((n) => t.includes(n)).length; };
-      const best = extras.reduce((m, x) => Math.max(m, score(x)), 0);
-      if (!best) return "";
-      const bits = extras.filter((x) => score(x) === best);
-      return `<div class="match-why">${bits
-        .slice(0, 2)
-        .map((x) => esc(x.pre || "") + markTerms(x.text, ts))
-        .join(" · ")}${bits.length > 2 ? ` · +${bits.length - 2} more` : ""}</div>`;
-    };
-    const orderWhy = (r, ts) => {
-      const p = purchById[r.payment_request_id];
-      // the invoice's items only when the receiving's own lines do not explain the match
-      const own = [...new Set(linesOf(r))];
-      const its = own.some((x) => hasAny(x, ts)) ? own : itemsOf(p);
-      return why([r.ref_number, r.supplier], [
-        ...(p && lower(p.ref_number) !== lower(r.ref_number) ? [{ pre: "Invoice no. ", text: p.ref_number }] : []),
-        ...(p && lower(p.payee_name) !== lower(r.supplier) ? [{ pre: "Supplier on the invoice: ", text: p.payee_name }] : []),
-        ...its.map((text) => ({ text })),
-      ], ts);
-    };
+    const orderHit = (r, ts) => recvHit(r, purchById[r.payment_request_id], linesOf(r), ts);
+    const orderWhy = (r, ts) => recvWhy(r, purchById[r.payment_request_id], linesOf(r), ts);
+    const purchHit = (p, ts) => hasAll([p.ref_number, p.payee_name, p.title, ...invoiceItems(p)].join("\n"), ts);
     const purchWhy = (p, ts) =>
-      why([p.ref_number, p.payee_name, p.title], itemsOf(p).map((text) => ({ text })), ts);
+      matchWhy([p.ref_number, p.payee_name, p.title], invoiceItems(p).map((text) => ({ text })), ts);
 
     const pillOpts = [["assigned", "Assigned to me"], ["mine", "Created by me"], ["all", "All"]];
     const hidden = notLinked.filter((p) => dismissed.has(p.id));
@@ -2359,26 +2418,13 @@
 
     // the search box stays put; only the lists under it are redrawn while typing
     root.innerHTML = `
-      <div class="toolbar">
-        <input id="recv-search" placeholder="Search item, supplier or invoice no…" autocomplete="off"
-               value="${esc(state.recvSearch || "")}" />
-        <button class="btn btn-ghost btn-sm${state.recvSearch ? "" : " hidden"}" id="recv-clear">✕ Clear</button>
-      </div>
+      <div class="toolbar">${searchBoxHtml("recv-search", state.recvSearch, "Search item, supplier or invoice no…")}</div>
       <div id="recv-body"></div>`;
     const body = $("#recv-body");
-    const searchBox = $("#recv-search");
-    const clearBtn = $("#recv-clear");
-    const setSearch = (text) => {
-      state.recvSearch = text;
-      if (searchBox.value !== text) searchBox.value = text;
-      clearBtn.classList.toggle("hidden", !text);
-      draw();
-    };
-    searchBox.addEventListener("input", () => setSearch(searchBox.value));
-    clearBtn.addEventListener("click", () => { setSearch(""); searchBox.focus(); });
+    const setSearch = wireSearchBox("recv-search", (text) => { state.recvSearch = text; draw(); });
 
     function draw() {
-      const ts = lower(state.recvSearch).split(/\s+/).filter(Boolean);
+      const ts = termsOf(state.recvSearch);
       const searching = ts.length > 0;
       // item names are on the lines: fetch them on the first search, then draw again
       if (searching && !lineMap) loadLines().then(() => { if (body.isConnected) draw(); });
@@ -2431,11 +2477,7 @@
       }
 
       html += filterPills(f, pillOpts);
-      const typed = esc(String(state.recvSearch || "").trim());
-      if (elsewhere && rows.length)
-        html += `<p class="recv-note">${elsewhere} more receiving order${
-          elsewhere === 1 ? " matches" : "s match"
-        } under <b>All</b>. <a href="#" id="recv-show-all">Show ${elsewhere === 1 ? "it" : "them"}</a></p>`;
+      if (elsewhere && rows.length) html += searchMore(elsewhere, "receiving order");
 
       if (rows.length) {
         html += `<div class="card table-wrap"><table>
@@ -2452,18 +2494,8 @@
               </tr>`
             )
             .join("")}</tbody></table></div>`;
-      } else if (elsewhere) {
-        html +=
-          '<div class="card panel empty"><div class="big">🔍</div><h3>Nothing in this filter</h3>' +
-          `<p class="sub">${elsewhere} receiving order${elsewhere === 1 ? " matches" : "s match"} “${typed}” under <b>All</b>.</p>` +
-          `<button class="btn btn-primary" id="recv-show-all">Show ${elsewhere === 1 ? "it" : "them"}</button></div>`;
-      } else if (searching && !lineMap) {
-        html += '<div class="loading">Searching…</div>';
       } else if (searching) {
-        html +=
-          '<div class="card panel empty"><div class="big">🔍</div><h3>Nothing matches</h3>' +
-          `<p class="sub">No receiving order matches “${typed}”.</p>` +
-          '<button class="btn btn-ghost" id="recv-clear-2">Clear search</button></div>';
+        html += searchEmpty(state.recvSearch, "receiving order", elsewhere, !lineMap);
       } else {
         html +=
           '<div class="card panel empty"><div class="big">📥</div><h3>Nothing here</h3>' +
@@ -2475,12 +2507,10 @@
       $$(".filter-pill", body).forEach((p) =>
         p.addEventListener("click", () => { state.recvFilter = p.dataset.filter; draw(); })
       );
-      $("#recv-show-all")?.addEventListener("click", (e) => {
-        e.preventDefault();
-        state.recvFilter = "all";
-        draw();
-      });
-      $("#recv-clear-2")?.addEventListener("click", () => { setSearch(""); searchBox.focus(); });
+      $$("[data-show-all]", body).forEach((b) =>
+        b.addEventListener("click", (e) => { e.preventDefault(); state.recvFilter = "all"; draw(); })
+      );
+      $$("[data-clear-search]", body).forEach((b) => b.addEventListener("click", () => setSearch("")));
       $$("tbody tr[data-id]", body).forEach((tr) =>
         tr.addEventListener("click", () => {
           const r = rows.find((x) => x.id === tr.dataset.id);
@@ -5602,87 +5632,155 @@
     };
     const validKeys = filterSets[mod].map((x) => x[0]);
     if (!validKeys.includes(state.trackFilter)) state.trackFilter = "all";
-    const f = state.trackFilter;
 
+    // Every record of the module. The status pills and the search both narrow
+    // this list in the browser, so a search can say what another status holds.
     const table = mod === "receiving" ? "receiving_orders" : "store_movements";
-    let query = sb.from(table).select("*").order("created_at", { ascending: false });
-    if (f !== "all") query = query.eq("status", f);
-    const { data, error } = await query;
-    if (error) { root.innerHTML = errorBox(error.message); return; }
-    const rows = data || [];
-
-    let body;
-    if (!rows.length) {
-      body = '<div class="card panel empty"><div class="big">📦</div><h3>Nothing here</h3><p class="sub">No items in this filter.</p></div>';
-    } else if (mod === "receiving") {
-      body = `<div class="card table-wrap"><table>
-        <thead><tr><th>Ref / PO</th><th>Supplier</th><th>Site</th><th>Checker</th><th>Status</th><th>Date</th><th></th></tr></thead>
-        <tbody>${rows
-          .map(
-            (r) => `<tr data-id="${r.id}">
-              <td>${esc(r.ref_number || "—")}</td>
-              <td>${esc(r.supplier || "—")}</td>
-              <td>${esc(r.location)}</td>
-              <td>${esc(userName(r.assigned_to))}</td>
-              <td>${recvBadge(r)}</td>
-              <td>${fmtDate(r.confirmed_at || r.created_at)}</td>
-              <td>${r.status !== "pending" ? `<button class="btn btn-ghost btn-sm row-print" data-id="${r.id}">🖨️</button>` : ""}</td>
-            </tr>`
-          )
-          .join("")}</tbody></table></div>`;
-    } else {
-      body = `<div class="card table-wrap"><table>
-        <thead><tr><th>Route</th><th>Requested by</th><th>Moved by</th><th>Status</th><th>Date</th><th></th></tr></thead>
-        <tbody>${rows
-          .map(
-            (m) => `<tr data-id="${m.id}">
-              <td><b>${esc(m.from_location)}</b> → <b>${esc(m.to_location)}</b></td>
-              <td>${esc(userName(m.created_by))}</td>
-              <td>${esc(userName(m.completed_by || m.assigned_to))}</td>
-              <td><span class="badge ${m.status}">${m.status}</span></td>
-              <td>${fmtDate(m.completed_at || m.created_at)}</td>
-              <td>${m.status === "completed" ? `<button class="btn btn-ghost btn-sm row-print" data-id="${m.id}">🖨️</button>` : ""}</td>
-            </tr>`
-          )
-          .join("")}</tbody></table></div>`;
+    const all = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await sb
+        .from(table).select("*").order("created_at", { ascending: false }).order("id").range(from, from + 999);
+      if (error) { root.innerHTML = errorBox(error.message); return; }
+      all.push(...(data || []));
+      if (!data || data.length < 1000) break;
     }
 
+    // ---- search ------------------------------------------------------------
+    // Receiving: item, supplier, invoice / PO number, as on the Receiving page.
+    // Transfers: item, site, or the people on the row. Item names (and the
+    // invoices receivings were started from) are read once, on the first search.
+    const noun = mod === "receiving" ? "receiving order" : "transfer";
+    let extra = null, extraLoad = null;
+    const loadExtra = () =>
+      extraLoad ||
+      (extraLoad = (async () => {
+        let found = { lines: {}, invoices: {} };
+        try {
+          if (mod === "receiving") {
+            const [lines, invoices] = await Promise.all([
+              itemNamesBy("receiving_lines", "order_id"), linkedInvoices(all)]);
+            found = { lines, invoices };
+          } else {
+            found = { lines: await itemNamesBy("movement_lines", "movement_id"), invoices: {} };
+          }
+        } catch (_) { /* search what is already on the page */ }
+        extra = found;
+      })());
+    const linesOf = (x) => (extra && extra.lines[x.id]) || [];
+    const invoiceOf = (r) => (extra && extra.invoices[r.payment_request_id]) || null;
+    const moveShown = (m) =>
+      [m.from_location, m.to_location, userName(m.created_by), userName(m.completed_by || m.assigned_to)];
+    const hit = (x, ts) =>
+      mod === "receiving"
+        ? recvHit(x, invoiceOf(x), linesOf(x), ts)
+        : hasAll([...moveShown(x), ...linesOf(x)].join("\n"), ts);
+    const whyOf = (x, ts) =>
+      mod === "receiving"
+        ? recvWhy(x, invoiceOf(x), linesOf(x), ts)
+        : matchWhy(moveShown(x), [...new Set(linesOf(x))].map((text) => ({ text })), ts);
+
     const pills = filterSets[mod]
-      .map(([key, label]) => `<button class="filter-pill ${key === f ? "active" : ""}" data-filter="${key}">${label}</button>`)
+      .map(([key, label]) => `<button class="filter-pill" data-filter="${key}">${label}</button>`)
       .join("");
-    root.innerHTML = seg + `<div class="toolbar">${pills}</div>` + body;
+    // the search box and the pills stay put; only the list under them is redrawn
+    root.innerHTML = seg + `
+      <div class="toolbar">${searchBoxHtml("track-search", state.trackSearch,
+        mod === "receiving" ? "Search item, supplier or invoice no…" : "Search item, site or person…")}</div>
+      <div class="toolbar">${pills}</div>
+      <div id="track-body"></div>`;
+    const body = $("#track-body");
+    const setSearch = wireSearchBox("track-search", (text) => { state.trackSearch = text; draw(); });
 
     $$(".seg button", root).forEach((b) =>
       b.addEventListener("click", () => { state.trackModule = b.dataset.mod; renderTracking(); })
     );
     $$(".filter-pill", root).forEach((p) =>
-      p.addEventListener("click", () => { state.trackFilter = p.dataset.filter; renderTracking(); })
+      p.addEventListener("click", () => { state.trackFilter = p.dataset.filter; draw(); })
     );
-    // row click -> reuse the standard detail modals
-    $$("tbody tr", root).forEach((tr) =>
-      tr.addEventListener("click", (e) => {
-        if (e.target.closest(".row-print")) return;
-        const rec = rows.find((x) => x.id === tr.dataset.id);
-        if (!rec) return;
-        if (mod === "receiving") openReceivingDetail(rec);
-        else openMovementDetail(rec);
-      })
-    );
-    // one-click report from the list
-    $$(".row-print", root).forEach((b) =>
-      b.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const rec = rows.find((x) => x.id === b.dataset.id);
-        if (!rec) return;
-        if (mod === "receiving") {
-          const { data: lines } = await sb.from("receiving_lines").select("*").eq("order_id", rec.id).order("position");
-          printReceivingReport(rec, lines || []);
-        } else {
-          const { data: lines } = await sb.from("movement_lines").select("*").eq("movement_id", rec.id).order("position");
-          printMovementReport(rec, lines || []);
-        }
-      })
-    );
+
+    function draw() {
+      const ts = termsOf(state.trackSearch);
+      const searching = ts.length > 0;
+      if (searching && !extra) loadExtra().then(() => { if (body.isConnected) draw(); });
+      const hl = (v) => markTerms(v, ts);
+      const f = state.trackFilter;
+      $$(".filter-pill", root).forEach((p) => p.classList.toggle("active", p.dataset.filter === f));
+
+      const found = searching ? all.filter((x) => hit(x, ts)) : all;
+      const rows = f === "all" ? found : found.filter((x) => x.status === f);
+      // matches the chosen status is hiding
+      const elsewhere = searching ? found.length - rows.length : 0;
+
+      let html = elsewhere && rows.length ? searchMore(elsewhere, noun) : "";
+      if (!rows.length) {
+        html += searching
+          ? searchEmpty(state.trackSearch, noun, elsewhere, !extra)
+          : '<div class="card panel empty"><div class="big">📦</div><h3>Nothing here</h3><p class="sub">No items in this filter.</p></div>';
+      } else if (mod === "receiving") {
+        html += `<div class="card table-wrap"><table>
+          <thead><tr><th>Ref / PO</th><th>Supplier</th><th>Site</th><th>Checker</th><th>Status</th><th>Date</th><th></th></tr></thead>
+          <tbody>${rows
+            .map(
+              (r) => `<tr data-id="${r.id}">
+                <td>${hl(r.ref_number || "—")}</td>
+                <td>${hl(r.supplier || "—")}${whyOf(r, ts)}</td>
+                <td>${esc(r.location)}</td>
+                <td>${esc(userName(r.assigned_to))}</td>
+                <td>${recvBadge(r)}</td>
+                <td>${fmtDate(r.confirmed_at || r.created_at)}</td>
+                <td>${r.status !== "pending" ? `<button class="btn btn-ghost btn-sm row-print" data-id="${r.id}">🖨️</button>` : ""}</td>
+              </tr>`
+            )
+            .join("")}</tbody></table></div>`;
+      } else {
+        html += `<div class="card table-wrap"><table>
+          <thead><tr><th>Route</th><th>Requested by</th><th>Moved by</th><th>Status</th><th>Date</th><th></th></tr></thead>
+          <tbody>${rows
+            .map(
+              (m) => `<tr data-id="${m.id}">
+                <td><b>${hl(m.from_location)}</b> → <b>${hl(m.to_location)}</b>${whyOf(m, ts)}</td>
+                <td>${hl(userName(m.created_by))}</td>
+                <td>${hl(userName(m.completed_by || m.assigned_to))}</td>
+                <td><span class="badge ${m.status}">${m.status}</span></td>
+                <td>${fmtDate(m.completed_at || m.created_at)}</td>
+                <td>${m.status === "completed" ? `<button class="btn btn-ghost btn-sm row-print" data-id="${m.id}">🖨️</button>` : ""}</td>
+              </tr>`
+            )
+            .join("")}</tbody></table></div>`;
+      }
+      body.innerHTML = html;
+
+      $$("[data-show-all]", body).forEach((b) =>
+        b.addEventListener("click", (e) => { e.preventDefault(); state.trackFilter = "all"; draw(); })
+      );
+      $$("[data-clear-search]", body).forEach((b) => b.addEventListener("click", () => setSearch("")));
+      // row click -> reuse the standard detail modals
+      $$("tbody tr", body).forEach((tr) =>
+        tr.addEventListener("click", (e) => {
+          if (e.target.closest(".row-print")) return;
+          const rec = rows.find((x) => x.id === tr.dataset.id);
+          if (!rec) return;
+          if (mod === "receiving") openReceivingDetail(rec);
+          else openMovementDetail(rec);
+        })
+      );
+      // one-click report from the list
+      $$(".row-print", body).forEach((b) =>
+        b.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const rec = rows.find((x) => x.id === b.dataset.id);
+          if (!rec) return;
+          if (mod === "receiving") {
+            const { data: lines } = await sb.from("receiving_lines").select("*").eq("order_id", rec.id).order("position");
+            printReceivingReport(rec, lines || []);
+          } else {
+            const { data: lines } = await sb.from("movement_lines").select("*").eq("movement_id", rec.id).order("position");
+            printMovementReport(rec, lines || []);
+          }
+        })
+      );
+    }
+    draw();
   }
 
   // ==========================================================================
